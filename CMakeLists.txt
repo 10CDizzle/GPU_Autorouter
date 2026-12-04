@@ -42,5 +42,8 @@ add_subdirectory(src/core)
 # Add subdirectories
 add_subdirectory(src/gui)
 
+# Command-line tools (route a board, export images).
+add_subdirectory(tools)
+
 # Add our tests directory, which will create the test executable.
 add_subdirectory(tests)

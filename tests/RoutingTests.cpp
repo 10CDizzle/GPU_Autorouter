@@ -8,6 +8,8 @@
 #include "core/PcbParser.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <map>
 #include <sstream>
 
 namespace {
@@ -277,6 +279,50 @@ TEST_CASE("Route: Thermal_Camera, all nets", "[core][routing][boards]")
     CHECK(result.nets_routed == result.nets_total);
 }
 
+namespace {
+/** Routes all routable nets of a sample board with its own rules and checks the result. */
+RoutingResult RouteSampleBoard(const std::string& relative, AutorouterCore& core)
+{
+    auto cached = LoadBoardCached(PcbFilePath(relative));
+    REQUIRE(cached != nullptr);
+    core.setPcbData(std::make_shared<PcbData>(*cached));
+    const std::vector<int> nets = core.getPcbData()->GetRoutableNetCodes();
+    const RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+    RoutingResult result = core.Route(settings, nets);
+    CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
+    CheckConnected(*core.getPcbData(), nets, result);
+    return result;
+}
+} // namespace
+
+TEST_CASE("Route: simple through-hole board routes completely", "[core][routing][boards]")
+{
+    AutorouterCore core;
+    const RoutingResult result = RouteSampleBoard("simple_2layer/ecc83-pp.kicad_pcb", core);
+    CHECK(result.nets_total == 9);
+    CHECK(result.success);
+}
+
+TEST_CASE("Route: an unroutable net is reported, the others still route", "[core][routing][boards]")
+{
+    AutorouterCore core;
+    const RoutingResult result = RouteSampleBoard("unroutable/unroutable.kicad_pcb", core);
+    CHECK(result.nets_total == 3);
+    CHECK(result.nets_routed == 2);
+    CHECK_FALSE(result.success);
+    REQUIRE(result.failed_nets.size() == 1);
+    CHECK(core.getPcbData()->GetNetName(result.failed_nets[0]) == "TRAPPED");
+}
+
+TEST_CASE("Route: a board without nets has nothing to do", "[core][routing][boards]")
+{
+    AutorouterCore core;
+    const RoutingResult result = RouteSampleBoard("no_nets/no_nets.kicad_pcb", core);
+    CHECK(result.nets_total == 0);
+    CHECK(result.success);
+    CHECK(core.getPcbData()->GetTracks().empty());
+}
+
 // Full routes of every sample board. Hidden by default ([.]) because the
 // large boards take minutes in a Debug build; run with "[slow]" in Release.
 TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
@@ -295,6 +341,23 @@ TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
             CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
             CheckConnected(*core.getPcbData(), nets, result);
             WARN(BoardTestName(path) << ": " << result.message << " in " << result.time_ms / 1000.0 << " s");
+
+            // Baseline: nets routed when this test was last updated. Raise these
+            // as the router improves; a drop means a regression.
+            static const std::map<std::string, int> kBaseline = {
+                {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 358}, {"ecc83-pp", 9},
+                {"pic_programmer", 34}, {"StickHub", 44},              {"interf_u", 102},
+                {"RoyalBlue54L-Feather", 45}, {"unroutable", 2},       {"no_nets", 0},
+                {"empty_board", 0},
+            };
+            const std::string stem = std::filesystem::u8path(path).stem().u8string();
+            auto it = kBaseline.find(stem);
+            if (it == kBaseline.end()) {
+                WARN("No routing baseline for " << stem << " yet");
+            } else {
+                INFO("Baseline for " << stem << ": " << it->second << " nets");
+                CHECK(result.nets_routed >= it->second);
+            }
         }
     }
 }

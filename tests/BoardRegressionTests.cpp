@@ -244,9 +244,49 @@ TEST_CASE("Board: every sample board is geometrically consistent", "[core][board
                 const double ratio = stats.padOnlyEnds ? double(stats.onSameNetPad) / stats.padOnlyEnds : 1.0;
                 INFO(stats.onSameNetPad << " of " << stats.padOnlyEnds
                                         << " free track ends land on a same-net pad or zone");
-                CHECK(stats.padOnlyEnds > 0);
+                // Real designs have track ends on pads; tiny handmade boards may not.
+                if (board->GetTracks().size() >= 20) CHECK(stats.padOnlyEnds > 0);
                 CHECK(ratio >= 0.95);
             }
         }
+    }
+}
+
+TEST_CASE("Board: pic_programmer (KiCad 10, nets named on items)", "[core][boards]")
+{
+    auto board = Load("through_hole_heavy/pic_programmer.kicad_pcb");
+    // KiCad 10 has no board-level net table; nets are created as items name them.
+    CHECK(board->GetNets().size() == 111);
+    CHECK(board->GetRoutableNetCodes().size() == 34);
+    CHECK(board->FindNetCode("VCC") > 0);
+    CHECK(board->FindNetCode("GND") > 0);
+    CHECK(board->GetPads().size() == 247);
+    CHECK(board->GetTracks().size() == 370);
+    CHECK(board->GetVias().size() == 6);
+    CHECK(board->GetDesignRules().source == "pic_programmer.kicad_pro");
+    for (const auto& t : board->GetTracks()) {
+        CHECK(t.netCode != kNoNet);
+    }
+}
+
+TEST_CASE("Board: RoyalBlue54L-Feather (8 layers)", "[core][boards]")
+{
+    auto board = Load("multi_layer/RoyalBlue54L-Feather.kicad_pcb");
+    CHECK(board->GetCopperLayerNames() == std::vector<std::string>{"F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu",
+                                                                    "In5.Cu", "In6.Cu", "B.Cu"});
+    CHECK(board->GetPads().size() == 398);
+    CHECK(board->GetRoutableNetCodes().size() == 69);
+    bool innerTrack = false;
+    for (const auto& t : board->GetTracks()) innerTrack |= (t.layer > 0 && t.layer < 7);
+    CHECK(innerTrack);
+}
+
+TEST_CASE("Board: no_nets", "[core][boards]")
+{
+    auto board = Load("no_nets/no_nets.kicad_pcb");
+    CHECK(board->GetPads().size() == 6);
+    CHECK(board->GetRoutableNetCodes().empty());
+    for (const auto& pad : board->GetPads()) {
+        CHECK(pad.netCode == kNoNet);
     }
 }

@@ -163,16 +163,21 @@ private:
     }
 
     // Net reference on an item: (net 3), (net 3 "GND"), or by name (net "GND").
-    int ReadNetRef(const SexpNode& node) const
+    // KiCad 10 drops the board-level net table and names nets on each item:
+    // such nets get codes in order of first appearance.
+    int ReadNetRef(const SexpNode& node)
     {
         const SexpNode* net = node.find("net");
         if (!net) return kNoNet;
         if (auto code = toInt(net->atomAt(1))) return *code;
-        if (const std::string* name = net->atomAt(1)) {
-            const int code = m_out.FindNetCode(*name);
-            return code >= 0 ? code : kNoNet;
-        }
-        return kNoNet;
+        const std::string* name = net->atomAt(1);
+        if (!name || name->empty()) return kNoNet;
+        const int code = m_out.FindNetCode(*name);
+        if (code >= 0) return code;
+        int next = 1;
+        for (const auto& declared : m_out.GetNets()) next = std::max(next, declared.code + 1);
+        m_out.AddNet(next, *name);
+        return next;
     }
 
     /** Copper mask from layer names; understands "*.Cu" and "F&B.Cu". */

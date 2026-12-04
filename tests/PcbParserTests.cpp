@@ -280,3 +280,28 @@ TEST_CASE("Parser: errors are reported, not thrown", "[core][parser]")
     CHECK(board->GetNets().empty());
     CHECK(board->GetTracks().empty());
 }
+
+TEST_CASE("Parser (KiCad 10): nets named on items without a net table", "[core][parser]")
+{
+    auto board = Parse(R"SX((kicad_pcb (version 20260206) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (footprint "R" (layer "F.Cu") (at 10 10)
+    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))
+    (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu") (net "VCC"))
+    (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net "GND"))
+    (pad "3" smd rect (at 3 0) (size 1 1) (layers "F.Cu"))
+  )
+  (segment (start 9 10) (end 5 10) (width 0.2) (layer "F.Cu") (net "VCC"))
+  (via (at 5 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))
+))SX");
+    // Codes are handed out in order of first appearance.
+    CHECK(board->FindNetCode("VCC") == 1);
+    CHECK(board->FindNetCode("GND") == 2);
+    CHECK(board->GetNets().size() == 2);
+    CHECK(FindPad(*board, "R1", "1").netCode == 1);
+    CHECK(FindPad(*board, "R1", "3").netCode == kNoNet);
+    REQUIRE(board->GetTracks().size() == 1);
+    CHECK(board->GetTracks()[0].netCode == 1);
+    REQUIRE(board->GetVias().size() == 1);
+    CHECK(board->GetVias()[0].netCode == 2);
+}

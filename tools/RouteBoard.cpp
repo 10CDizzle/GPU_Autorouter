@@ -1,0 +1,128 @@
+// RouteBoard: command-line driver for the core library (no wxWidgets).
+//
+//   RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]
+//
+// Prints a summary of the board, routes every routable net with the board's
+// own design rules, checks the result (clearance + connectivity) and writes
+// <name>_before.svg / <name>_after.svg into DIR (default: current directory).
+
+#include "core/AutorouterCore.h"
+#include "core/BoardCheck.h"
+#include "core/PcbData.h"
+#include "core/SvgExport.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+namespace fs = std::filesystem;
+
+namespace {
+int Usage()
+{
+    std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n";
+    return 2;
+}
+
+std::string Fmt(const char* format, double a, double b = 0, double c = 0, double d = 0)
+{
+    char buffer[256];
+    std::snprintf(buffer, sizeof(buffer), format, a, b, c, d);
+    return buffer;
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc < 2) return Usage();
+    std::string boardPath = argv[1];
+    fs::path outDir = ".";
+    int passes = -1;
+    double pitch = -1.0;
+    bool route = true;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--out-dir" && i + 1 < argc) outDir = fs::u8path(argv[++i]);
+        else if (arg == "--passes" && i + 1 < argc) passes = std::atoi(argv[++i]);
+        else if (arg == "--pitch" && i + 1 < argc) pitch = std::atof(argv[++i]);
+        else if (arg == "--no-route") route = false;
+        else return Usage();
+    }
+
+    AutorouterCore core;
+    if (!core.loadPcbFile(boardPath)) {
+        std::cerr << "error: " << core.getLastError() << "\n";
+        return 1;
+    }
+    PcbData& board = *core.getPcbData();
+    const std::string name = fs::u8path(boardPath).stem().u8string();
+
+    // --- Summary ---------------------------------------------------------
+    const std::vector<int> nets = board.GetRoutableNetCodes();
+    const DesignRules& rules = board.GetDesignRules();
+    const BBox outline = board.GetOutlineBoundingBox();
+    std::string layerNames;
+    for (const auto& l : board.GetCopperLayerNames()) layerNames += (layerNames.empty() ? "" : " ") + l;
+    std::cout << "Board:   " << name << "\n"
+              << "Layers:  " << board.GetCopperLayerCount() << " (" << layerNames << ")\n"
+              << "Size:    " << (outline.IsValid() ? Fmt("%.1f x %.1f mm", outline.Width(), outline.Height()) : "no outline") << "\n"
+              << "Items:   " << board.GetPads().size() << " pads, " << board.GetTracks().size() << " tracks, "
+              << board.GetVias().size() << " vias, " << board.GetZones().size() << " zones\n"
+              << "Nets:    " << board.GetNets().size() << " declared, " << nets.size() << " routable\n"
+              << "Rules:   " << Fmt("track %.3f, clearance %.3f, via %.3f/%.3f mm", rules.trackWidth, rules.clearance,
+                                    rules.viaDiameter, rules.viaDrill)
+              << " (" << (rules.source.empty() ? "built-in defaults" : rules.source) << ")\n";
+
+    fs::create_directories(outDir);
+    SvgOptions before;
+    before.title = name + " - original";
+    before.subtitle = {std::to_string(board.GetTracks().size()) + " tracks, " + std::to_string(board.GetVias().size()) +
+                       " vias as designed"};
+    WriteBoardSvg(board, (outDir / (name + "_before.svg")).u8string(), before);
+
+    if (!route) return 0;
+
+    // --- Route -----------------------------------------------------------
+    RoutingSettings settings = AutorouterCore::DefaultSettingsFor(board);
+    if (passes > 0) settings.routing_passes = passes;
+    if (pitch > 0) settings.grid_pitch = pitch;
+    settings.progress_callback = [](const std::string& msg) { std::cout << "  " << msg << "\n"; };
+    std::cout << "Routing: " << nets.size() << " nets, grid " << Fmt("%.3f", settings.grid_pitch) << " mm, "
+              << settings.routing_passes << " passes\n";
+    const RoutingResult result = core.Route(settings, nets);
+
+    // --- Check -----------------------------------------------------------
+    int violations = 0, padEntry = 0, disconnected = 0;
+    for (const auto& v : CheckRoutedClearances(board, settings.clearance)) {
+        (v.atPadEntry ? padEntry : violations)++;
+    }
+    std::vector<int> unrouted = result.failed_nets;
+    for (int code : nets) {
+        bool failed = false;
+        for (int f : result.failed_nets) failed |= (f == code);
+        if (!failed && !IsNetConnected(board, code)) {
+            ++disconnected;
+            unrouted.push_back(code);
+        }
+    }
+    const double pct = nets.empty() ? 100.0 : 100.0 * result.nets_routed / nets.size();
+    std::cout << "Result:  " << result.message << Fmt(" (%.1f%%) in %.2f s", pct, result.time_ms / 1000.0) << "\n"
+              << "Check:   " << violations << " clearance violations, " << padEntry << " pad-entry exceptions, "
+              << disconnected << " routed nets not connected\n";
+
+    SvgOptions after;
+    after.title = name + " - autorouted";
+    after.subtitle = {std::to_string(result.nets_routed) + " of " + std::to_string(nets.size()) + " nets routed" +
+                          Fmt(" (%.1f%%), %.0f mm of track, ", pct, result.total_track_length) +
+                          std::to_string(result.via_count) + " vias, " + Fmt("%.1f s", result.time_ms / 1000.0),
+                      Fmt("track %.3f / clearance %.3f / via %.3f mm, grid %.3f mm", settings.track_width,
+                          settings.clearance, settings.via_diameter, settings.grid_pitch)};
+    after.dimExistingCopper = true;
+    after.ratsnestNets = unrouted;
+    const fs::path afterPath = outDir / (name + "_after.svg");
+    WriteBoardSvg(board, afterPath.u8string(), after);
+    std::cout << "Images:  " << (outDir / (name + "_before.svg")).u8string() << ", " << afterPath.u8string() << "\n";
+    return (violations == 0 && disconnected == 0) ? 0 : 3;
+}

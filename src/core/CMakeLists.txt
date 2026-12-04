@@ -8,6 +8,7 @@ add_library(AutorouterCore
     PathSearch.cpp
     GridRouter.cpp
     BoardCheck.cpp
+    SvgExport.cpp
     AutorouterCore.cpp
 )
 

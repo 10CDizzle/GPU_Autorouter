@@ -38,6 +38,18 @@ On Windows, CMake ships with the VS Build Tools (not on PATH):
 `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`.
 The existing build tree is `build/windows-msvc-debug` (preset `windows-msvc-debug`).
 
+### Routing Boards from the Command Line / Pictures
+
+`tools/RouteBoard` (no wx) prints board stats, routes all nets with the board's rules, runs the
+clearance/connectivity checks and writes `<name>_before.svg` / `<name>_after.svg` (failed nets drawn
+as a dashed ratsnest). `tools/render_boards.ps1` runs it on every test board and converts the SVGs to
+PNG with headless Chrome/Edge into `build/route_images/` (plus `summary.txt`).
+
+```bash
+./build/windows-msvc-debug/bin/Release/RouteBoard.exe tests/pcb_files/simple_2layer/ecc83-pp.kicad_pcb --out-dir out
+pwsh ./tools/render_boards.ps1            # all boards -> build/route_images
+```
+
 ### Running the GUI Application
 
 ```bash
@@ -126,7 +138,11 @@ libraries - no wxWidgets - which also guards that the core stays wx-free. `tests
 - `TestBoards.h`: board discovery and `LoadBoardCached()` - Catch2 re-runs a test case per leaf
   SECTION, so always load boards through the cache.
 
-Place `.kicad_pcb` files in `tests/pcb_files/` (any subdirectory) and they are picked up automatically.
+Place `.kicad_pcb` files in `tests/pcb_files/` (any subdirectory) and they are picked up automatically. Sample boards
+cover the categories in `tests/pcb_files/description.txt` (sources and licences in `credits.txt`;
+the KiCad demo boards are GPLv3+). Formats span KiCad 4 (2017) to KiCad 10 (nets named on items, no
+net table). The `[slow]` test holds a per-board baseline of routed nets: raise it when the router
+improves.
 
 ## wxWidgets Integration
 

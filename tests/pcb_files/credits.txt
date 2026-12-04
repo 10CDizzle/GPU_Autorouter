@@ -8,3 +8,16 @@ Source: https://github.com/jobitjoseph/MLX90640-Thermal-Camera
 Project: mixed_components
 Original Name: A64-OLinuXino (and other variants)
 Source: https://github.com/OLIMEX/OLINUXINO
+
+Projects from the KiCad source tree (demos/), https://gitlab.com/kicad/code/kicad/-/tree/master/demos
+Distributed with KiCad under the GNU GPL v3 or later; used here unmodified as test data.
+  simple_2layer/ecc83-pp            - demos/ecc83 (small through-hole tube preamp, KiCad 9 format)
+  through_hole_heavy/pic_programmer - demos/pic_programmer (KiCad 10 format: nets named on items)
+  medium_density/interf_u           - demos/interf_u (2-layer, ~110 nets)
+  fine_pitch_smd/StickHub           - demos/stickhub (USB hub, 0.15 mm rules)
+  multi_layer/RoyalBlue54L-Feather  - demos/royalblue54L_feather (8 copper layers)
+
+Handmade for this project:
+  unroutable/unroutable  - net TRAPPED has a pad enclosed by a ring of SHIELD copper on F.Cu with a
+                           via keepout over it, so it cannot be routed; OK1 and OK2 are easy nets.
+  no_nets/no_nets        - footprints and pads but no nets at all.
