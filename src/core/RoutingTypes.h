@@ -60,8 +60,11 @@ struct RoutingSettings {
     bool preferred_directions = false;
     double wrong_way_factor = 1.5;
 
-    /** Back end for the path searches. Results differ slightly between back ends (equal-cost ties). */
-    SearchBackend search_backend = SearchBackend::Cpu;
+    /**
+     * Back end for the path searches: the GPU when there is one. Results
+     * differ between back ends (equal-cost ties); the CPU is deterministic.
+     */
+    SearchBackend search_backend = SearchBackend::Auto;
 
     /** Copper layers the router may use (bit i = layer i). */
     LayerMask allowed_layers = ~LayerMask(0);

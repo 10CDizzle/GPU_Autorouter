@@ -66,23 +66,31 @@ private:
     bool IsHemmedIn(int rs, int net, const std::vector<uint32_t>& cells) const;
     void AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob& job, std::vector<uint32_t>& terminals);
     void UseStubAt(NetJob& job, uint32_t cell);
-    /** A net being connected pad by pad: one search per step. */
+    /** A net being connected pad by pad, one or more pads per step. */
     struct NetSearch {
         NetJob* job = nullptr;
         bool strict = false;
         std::vector<char> connected, failed;
-        std::vector<uint32_t> tree; // cells of everything connected so far
-        size_t root = 0, next = 0;  // first pad; pad being searched for
-        SearchCosts costs;
+        std::vector<uint32_t> tree;            // cells of everything connected so far
+        size_t root = 0;                       // first pad
+        SearchCosts costs;                     // the net's costs (no window)
+        std::vector<size_t> targets;           // pads searched for in this step, nearest first
+        std::vector<SearchCosts> targetCosts;  // their costs (strict: with a window)
     };
     /** Starts routing a net (dropping its old paths). False if there is nothing to search. */
     bool BeginNet(NetSearch& state, NetJob& job, bool strict);
-    /** Picks the next pad to connect and sets up its search. False when the net is finished. */
-    bool NextTarget(NetSearch& state);
-    void FinishSearch(NetSearch& state, SearchRequest& request, double searchMs);
     /**
-     * Routes the nets together: each step searches for one more pad of every
-     * unfinished net, all in one PathSearch::FindPaths batch.
+     * Picks up to `width` pads to search for next (nearest to the connected
+     * ones first) and sets up their searches. False when the net is finished.
+     */
+    bool NextTargets(NetSearch& state, size_t width);
+    /** Applies the results of a step's searches (one request per target). */
+    void FinishSearches(NetSearch& state, SearchRequest* requests, double searchMs);
+    /** Length of a path along its cell centres (mm). */
+    double PathLength(const std::vector<uint32_t>& path) const;
+    /**
+     * Routes the nets together: each step searches for one or more pads of
+     * every unfinished net, all in one PathSearch::FindPaths batch.
      */
     void RouteNets(const std::vector<NetJob*>& jobs, bool strict);
     /**

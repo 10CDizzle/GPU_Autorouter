@@ -10,6 +10,7 @@
 
 #include "core/AutorouterCore.h"
 #include "core/BoardCheck.h"
+#include "core/PathSearch.h"
 #include "core/PcbData.h"
 #include "core/SvgExport.h"
 
@@ -49,7 +50,7 @@ int main(int argc, char** argv)
     double viaCost = -1, bendCost = -1, wrongWay = -1;
     int directions = -1; // -1: keep the default, 0: off, 1: on
     bool netClasses = true;
-    SearchBackend backend = SearchBackend::Cpu;
+    SearchBackend backend = SearchBackend::Auto; // the GPU if there is one
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--out-dir" && i + 1 < argc) outDir = fs::u8path(argv[++i]);
@@ -103,6 +104,8 @@ int main(int argc, char** argv)
     // --- Route -----------------------------------------------------------
     RoutingSettings settings = AutorouterCore::DefaultSettingsFor(board);
     if (passes > 0) settings.routing_passes = passes;
+    std::string gpu;
+    const bool haveGpu = CudaSearchAvailable(&gpu);
     if (pitch > 0) settings.grid_pitch = pitch;
     if (viaCost >= 0) settings.via_cost = viaCost;
     if (bendCost >= 0) settings.bend_cost = bendCost;
@@ -111,8 +114,10 @@ int main(int argc, char** argv)
     settings.use_net_classes = netClasses;
     settings.search_backend = backend;
     settings.progress_callback = [](const std::string& msg) { std::cout << "  " << msg << "\n"; };
+    const bool onGpu = backend != SearchBackend::Cpu && haveGpu;
     std::cout << "Routing: " << nets.size() << " nets, grid " << Fmt("%.3f", settings.grid_pitch) << " mm, "
-              << settings.routing_passes << " passes\n";
+              << settings.routing_passes << " passes, searching on the " << (onGpu ? "GPU (" + gpu + ")" : "CPU")
+              << "\n";
     const RoutingResult result = core.Route(settings, nets);
 
     // --- Check -----------------------------------------------------------

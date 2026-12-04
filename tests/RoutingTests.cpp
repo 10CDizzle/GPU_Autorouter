@@ -390,6 +390,7 @@ TEST_CASE("Route: Thermal_Camera, all nets", "[core][routing][boards]")
 
     std::vector<std::string> progress;
     RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+    settings.search_backend = SearchBackend::Cpu; // the reference: deterministic
     settings.progress_callback = [&](const std::string& msg) { progress.push_back(msg); };
     RoutingResult result = core.Route(settings, nets);
 
@@ -416,7 +417,8 @@ RoutingResult RouteSampleBoard(const std::string& relative, AutorouterCore& core
     REQUIRE(cached != nullptr);
     core.setPcbData(std::make_shared<PcbData>(*cached));
     const std::vector<int> nets = core.getPcbData()->GetRoutableNetCodes();
-    const RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+    RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+    settings.search_backend = SearchBackend::Cpu; // the reference: deterministic
     RoutingResult result = core.Route(settings, nets);
     CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
     CheckConnected(*core.getPcbData(), nets, result);
@@ -454,7 +456,8 @@ TEST_CASE("Route: a board without nets has nothing to do", "[core][routing][boar
 
 // Full routes of every sample board. Hidden by default ([.]) because the
 // large boards take minutes in a Debug build; run with "[slow]" in Release.
-TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
+namespace {
+void RouteEverySampleBoard(SearchBackend backend, const std::map<std::string, int>& baseline)
 {
     for (const auto& path : DiscoverPcbFiles()) {
         SECTION(BoardTestName(path))
@@ -465,23 +468,16 @@ TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
             core.setPcbData(std::make_shared<PcbData>(*cached));
             const std::vector<int> nets = core.getPcbData()->GetRoutableNetCodes();
 
-            const RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+            RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+            settings.search_backend = backend;
             RoutingResult result = core.Route(settings, nets);
             CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
             CheckConnected(*core.getPcbData(), nets, result);
             WARN(BoardTestName(path) << ": " << result.message << " in " << result.time_ms / 1000.0 << " s");
 
-            // Baseline: nets routed when this test was last updated. Raise these
-            // as the router improves; a drop means a regression.
-            static const std::map<std::string, int> kBaseline = {
-                {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 391}, {"ecc83-pp", 9},
-                {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 110},
-                {"RoyalBlue54L-Feather", 48}, {"unroutable", 2},       {"no_nets", 0},
-                {"empty_board", 0},
-            };
             const std::string stem = std::filesystem::u8path(path).stem().u8string();
-            auto it = kBaseline.find(stem);
-            if (it == kBaseline.end()) {
+            auto it = baseline.find(stem);
+            if (it == baseline.end()) {
                 WARN("No routing baseline for " << stem << " yet");
             } else {
                 INFO("Baseline for " << stem << ": " << it->second << " nets");
@@ -489,4 +485,35 @@ TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
             }
         }
     }
+}
+} // namespace
+
+TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
+{
+    // Nets routed by the CPU reference when this test was last updated. Raise
+    // these as the router improves; a drop means a regression.
+    RouteEverySampleBoard(SearchBackend::Cpu, {
+        {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 391}, {"ecc83-pp", 9},
+        {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 110},
+        {"RoyalBlue54L-Feather", 48}, {"unroutable", 2},       {"no_nets", 0},
+        {"empty_board", 0},
+    });
+}
+
+TEST_CASE("Route: every sample board on the GPU", "[.][slow][routing][boards][cuda]")
+{
+    std::string device;
+    if (!CudaSearchAvailable(&device)) {
+        WARN("Skipped: " << device);
+        return;
+    }
+    // GPU runs differ from run to run (atomics decide ties), and negotiation
+    // amplifies that: these floors sit below the spread seen over many runs
+    // (interf_u 103-108, A64 383-388, RoyalBlue 49-50 at the time).
+    RouteEverySampleBoard(SearchBackend::Cuda, {
+        {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 378}, {"ecc83-pp", 9},
+        {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 100},
+        {"RoyalBlue54L-Feather", 46}, {"unroutable", 2},       {"no_nets", 0},
+        {"empty_board", 0},
+    });
 }

@@ -28,7 +28,8 @@
 
 namespace {
 
-constexpr int kBlock = 512;
+constexpr int kBlock = 1024;
+constexpr int kGroup = 8; // threads per expanded cell
 constexpr int kMaxLayers = 32;
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 constexpr unsigned long long kInfLabel = ~0ull;
@@ -68,6 +69,7 @@ struct ScratchParams {
     uint32_t* goalStamp;
     uint32_t* list[3];
     uint32_t* touched;
+    uint32_t* expand; // cells of the current round to expand
     uint32_t capacity;
 };
 
@@ -117,11 +119,7 @@ __device__ __forceinline__ int StepIndex(int dx, int dy)
     return d == 15 ? -1 : d;
 }
 
-/**
- * One search per block. kVia is the most via targets (other allowed layers)
- * a cell can have; the host picks the smallest instantiation that fits.
- */
-template <int kVia>
+/** One search per block. */
 __global__ void __launch_bounds__(kBlock)
     SearchKernel(const GridParams g, const RuleSetParams* __restrict__ ruleSets,
                  const ScratchParams* __restrict__ scratches, const QueryParams* __restrict__ queries,
@@ -133,7 +131,7 @@ __global__ void __launch_bounds__(kBlock)
     __shared__ unsigned long long sBest; // Label(cost, goal cell)
     __shared__ uint32_t sCount[3];
     __shared__ int sCur, sNext, sFar;
-    __shared__ uint32_t sTouched, sExpansions, sRound, sBand, sMinFar, sMinStart, sLength, sOverflow;
+    __shared__ uint32_t sTouched, sExpansions, sRound, sBand, sMinFar, sMinStart, sLength, sOverflow, sExpandCount;
     __shared__ float sThreshold;
     __shared__ int sDone;
 
@@ -148,7 +146,7 @@ __global__ void __launch_bounds__(kBlock)
         sCur = 0;
         sNext = 1;
         sFar = 2;
-        sTouched = sExpansions = sLength = sOverflow = 0;
+        sTouched = sExpansions = sLength = sOverflow = sExpandCount = 0;
         sRound = sBand = 1;
         sMinFar = sMinStart = kInfBits;
         sDone = 0;
@@ -193,10 +191,15 @@ __global__ void __launch_bounds__(kBlock)
     __syncthreads();
 
     // --- Wavefront rounds --------------------------------------------------
+    // Each frontier cell is expanded by a group of kGroup = 8 threads, one per
+    // step direction (each also takes one via target): a warp's loads for 4
+    // cells' 32 neighbours then touch about a dozen cache lines instead of 32.
     constexpr int kDx[8] = {1, 1, 0, -1, -1, -1, 0, 1};
     constexpr int kDy[8] = {0, 1, 1, 1, 0, -1, -1, -1};
-    constexpr float kLen[8] = {1.0f, 1.41421356f, 1.0f, 1.41421356f, 1.0f, 1.41421356f, 1.0f, 1.41421356f};
-    constexpr int kN = 8 + kVia;
+    const int dir = tid & (kGroup - 1);
+    const int dx = kDx[dir], dy = kDy[dir];
+    const int stepOffset = dy * nx + dx;
+    const float stepLength = pitch * ((dir & 1) ? 1.41421356f : 1.0f);
     const int net = q.net;
     const bool strict = q.strict != 0;
     const float pf = q.presentFactor;
@@ -210,17 +213,15 @@ __global__ void __launch_bounds__(kBlock)
         uint32_t* nextList = sc.list[nxt];
         uint32_t* farList = sc.list[far];
 
+        // Phase 1, a thread per cell: drop cells that cannot beat the best
+        // goal, park those beyond the band in the far list (re-scanned often,
+        // so this must stay cheap) and compact the rest for expansion.
         for (uint32_t i = tid; i < count; i += kBlock) {
             const uint32_t s = curList[i];
             const int l = static_cast<int>(s / g.stride);
             const uint32_t planar = s - static_cast<uint32_t>(l) * g.stride;
-            const int x = static_cast<int>(planar % nx), y = static_cast<int>(planar / nx);
-
-            // Cells beyond the band (or that cannot beat the best goal) are
-            // decided from their label alone: the far list is re-scanned often.
-            const unsigned long long v = LoadLabel(&sc.label[s]);
-            const float gs = CostOf(v);
-            const float f = gs + heuristic(x, y);
+            const float f = CostOf(LoadLabel(&sc.label[s])) +
+                            heuristic(static_cast<int>(planar % nx), static_cast<int>(planar / nx));
             if (f >= bestCost()) continue;
             if (f > threshold) {
                 if (atomicExch(&sc.farStamp[s], band) != band) {
@@ -229,40 +230,39 @@ __global__ void __launch_bounds__(kBlock)
                 }
                 continue;
             }
+            sc.expand[atomicAdd(&sExpandCount, 1u)] = s;
+        }
+        __syncthreads();
+        const uint32_t expandCount = sExpandCount;
+        if (tid == 0) expansions += expandCount;
 
-            // Issue every load of the expansion at once - the 8 planar
-            // neighbours and the via targets on the other layers - so their
-            // latencies overlap instead of adding up.
-            const int32_t viaOwner = r.viaOwner[planar];
-            const uint16_t viaCongestion = r.viaUsage[planar];
+        // Phase 2, a group of threads per cell: expand.
+        for (uint32_t i = tid / kGroup; i < expandCount; i += kBlock / kGroup) {
+            const uint32_t s = sc.expand[i];
+            const int l = static_cast<int>(s / g.stride);
+            const uint32_t planar = s - static_cast<uint32_t>(l) * g.stride;
+            const int x = static_cast<int>(planar % nx), y = static_cast<int>(planar / nx);
+            const unsigned long long v = LoadLabel(&sc.label[s]);
+            const float gs = CostOf(v);
+
+            // This lane's planar neighbour and via target: issue all loads at once.
+            const int x2 = x + dx, y2 = y + dy;
+            bool okStep = x2 >= q.wx0 && y2 >= q.wy0 && x2 <= q.wx1 && y2 <= q.wy1;
+            const uint32_t nStep = s + static_cast<uint32_t>(stepOffset);
             // Only cells in the targets' bounding box can be goals.
             const bool nearGoal = x + 1 >= q.tx0 && x - 1 <= q.tx1 && y + 1 >= q.ty0 && y - 1 <= q.ty1;
+            const int32_t viaOwner = r.viaOwner[planar];
+            const uint16_t viaCongestion = r.viaUsage[planar];
             const uint32_t otherLayers = g.allowed & ~(1u << l);
-            uint32_t nb[kN], goal[kN];
-            int32_t own[kN], pad[kN];
-            uint16_t use[kN];
-            float hist[kN];
-            bool ok[kN];
-#pragma unroll
-            for (int d = 0; d < kN; ++d) {
-                if (d < 8) {
-                    const int x2 = x + kDx[d], y2 = y + kDy[d];
-                    ok[d] = x2 >= q.wx0 && y2 >= q.wy0 && x2 <= q.wx1 && y2 <= q.wy1;
-                    nb[d] = s + static_cast<uint32_t>(kDy[d] * nx + kDx[d]);
-                } else {
-                    const uint32_t l2 = __fns(otherLayers, 0, d - 7); // (d-7)-th other allowed layer
-                    ok[d] = l2 < 32u;
-                    nb[d] = planar + l2 * g.stride;
-                }
-                const int2 cell = ok[d] ? r.cell[nb[d]] : make_int2(-1, 0);
-                own[d] = cell.x;
-                pad[d] = cell.y;
-                goal[d] = (ok[d] && nearGoal) ? sc.goalStamp[nb[d]] : 0;
-                const uint32_t congestion = (ok[d] && d < 8) ? r.congestion[nb[d]] : 0u;
-                use[d] = static_cast<uint16_t>(congestion & 0xFFFFu);
-                hist[d] = static_cast<float>(congestion >> 16) * (1.0f / kHistoryScale);
-            }
-            ++expansions;
+            const bool viaSiteOk = (viaOwner == 0 || viaOwner == net) && !(strict && viaCongestion > 0);
+            const uint32_t l2 = __fns(otherLayers, 0, dir + 1); // dir-th other allowed layer
+            bool okVia = viaSiteOk && l2 < 32u;
+            const uint32_t nVia = planar + l2 * g.stride;
+            const int2 cellStep = okStep ? r.cell[nStep] : make_int2(-1, 0);
+            const uint32_t congestion = okStep ? r.congestion[nStep] : 0u;
+            const uint32_t goalStep = (okStep && nearGoal) ? sc.goalStamp[nStep] : 0u;
+            const int2 cellVia = okVia ? r.cell[nVia] : make_int2(-1, 0);
+            const uint32_t goalVia = (okVia && nearGoal) ? sc.goalStamp[nVia] : 0u;
 
             // Direction we arrived in (within this layer), for the bend cost.
             int incoming = -1;
@@ -272,57 +272,57 @@ __global__ void __launch_bounds__(kBlock)
                 incoming = StepIndex(x - static_cast<int>(pp % nx), y - static_cast<int>(pp / nx));
             }
 
-            // Costs of every move; drop illegal ones and ones that cannot beat the best goal.
-            const float* dirFactor = g.dirFactor[l];
+            // Costs; drop illegal moves and ones that cannot beat the best goal.
             const float best = bestCost();
-            const bool viaOk = g.nl > 1 && (viaOwner == 0 || viaOwner == net) && !(strict && viaCongestion > 0);
-            const float viaG = gs + g.viaCost * (1.0f + pf * static_cast<float>(viaCongestion));
-            float ng[kN];
-#pragma unroll
-            for (int d = 0; d < kN; ++d) {
-                ng[d] = 0.0f;
-                if (!ok[d]) continue;
-                if ((own[d] != 0 && own[d] != net && pad[d] != net) || (strict && use[d] > 0) || (d >= 8 && !viaOk)) {
-                    ok[d] = false;
-                    continue;
+            auto passable = [&](int2 c) { return c.x == 0 || c.x == net || c.y == net; };
+            const uint32_t use = congestion & 0xFFFFu;
+            float gStep = 0.0f;
+            okStep = okStep && passable(cellStep) && !(strict && use > 0);
+            if (okStep) {
+                const float hist = static_cast<float>(congestion >> 16) * (1.0f / kHistoryScale);
+                float cost = stepLength * g.dirFactor[l][dir] * (1.0f + hist) * (1.0f + pf * static_cast<float>(use));
+                if (incoming >= 0 && incoming != dir) {
+                    const int turn = abs(incoming - dir);
+                    cost += g.bendCost * static_cast<float>(min(turn, 8 - turn));
                 }
-                if (d < 8) {
-                    float cost = pitch * kLen[d] * dirFactor[d] * (1.0f + hist[d]) *
-                                 (1.0f + pf * static_cast<float>(use[d]));
-                    if (incoming >= 0 && incoming != d) {
-                        const int turn = abs(incoming - d);
-                        cost += g.bendCost * static_cast<float>(min(turn, 8 - turn));
-                    }
-                    ng[d] = gs + cost;
-                    ok[d] = ng[d] + heuristic(x + kDx[d], y + kDy[d]) < best;
-                } else {
-                    ng[d] = viaG;
-                    ok[d] = viaG + heuristic(x, y) < best;
-                }
+                gStep = gs + cost;
+                okStep = gStep + heuristic(x2, y2) < best;
             }
+            const float gVia = gs + g.viaCost * (1.0f + pf * static_cast<float>(viaCongestion));
+            okVia = okVia && passable(cellVia) && gVia + heuristic(x, y) < best;
 
-            // All label updates at once, then their consequences.
-            unsigned long long old[kN];
-#pragma unroll
-            for (int d = 0; d < kN; ++d) old[d] = ok[d] ? atomicMin(&sc.label[nb[d]], Label(ng[d], s)) : 0ull;
-#pragma unroll
-            for (int d = 0; d < kN; ++d) {
-                if (!ok[d] || Label(ng[d], s) >= old[d]) continue;
-                const uint32_t n = nb[d];
-                if (old[d] == kInfLabel) sc.touched[atomicAdd(&sTouched, 1u)] = n;
-                if (goal[d] == q.generation) {
-                    atomicMin(&sBest, Label(ng[d], n)); // goals end paths: never expanded
-                    continue;
+            // Label updates, then their consequences.
+            auto settle = [&](uint32_t n, float ng, unsigned long long old, uint32_t goalStamp) {
+                if (Label(ng, s) >= old) return;
+                if (old == kInfLabel) sc.touched[atomicAdd(&sTouched, 1u)] = n;
+                if (goalStamp == q.generation) {
+                    atomicMin(&sBest, Label(ng, n)); // goals end paths: never expanded
+                    return;
                 }
-                if ((old[d] == kInfLabel || ng[d] < CostOf(old[d])) &&
-                    atomicExch(&sc.nextStamp[n], nextTag) != nextTag) {
+                if ((old == kInfLabel || ng < CostOf(old)) && atomicExch(&sc.nextStamp[n], nextTag) != nextTag) {
                     nextList[atomicAdd(&sCount[nxt], 1u)] = n;
+                }
+            };
+            const unsigned long long oldStep = okStep ? atomicMin(&sc.label[nStep], Label(gStep, s)) : 0ull;
+            const unsigned long long oldVia = okVia ? atomicMin(&sc.label[nVia], Label(gVia, s)) : 0ull;
+            if (okStep) settle(nStep, gStep, oldStep, goalStep);
+            if (okVia) settle(nVia, gVia, oldVia, goalVia);
+
+            // Boards with more than 9 allowed layers: the remaining via targets.
+            if (viaSiteOk && gVia + heuristic(x, y) < best) {
+                for (int k = dir + kGroup;; k += kGroup) {
+                    const uint32_t lk = __fns(otherLayers, 0, k + 1);
+                    if (lk >= 32u) break;
+                    const uint32_t n = planar + lk * g.stride;
+                    if (!passable(r.cell[n])) continue;
+                    settle(n, gVia, atomicMin(&sc.label[n], Label(gVia, s)), nearGoal ? sc.goalStamp[n] : 0u);
                 }
             }
         }
         __syncthreads();
         if (tid == 0) {
             ++sRound;
+            sExpandCount = 0;
             sCount[cur] = 0;
             sCur = nxt;
             sNext = cur;
@@ -458,6 +458,14 @@ public:
             if (!m_broken && r.costs.strict && m_cpu.ProvenUnreachable(r.net, *r.sources, *r.targets, r.costs)) continue;
             gpu.push_back(&r);
         }
+        if (!gpu.empty() && m_scratch.size() < std::min(gpu.size(), static_cast<size_t>(m_slots))) {
+            // More slots: if memory runs out, make do with those there are.
+            std::string error;
+            if (!AddSlots(std::min(gpu.size(), static_cast<size_t>(m_slots)), error)) {
+                cudaGetLastError(); // clear the allocation error
+                m_slots = static_cast<int>(m_scratch.size());
+            }
+        }
         for (size_t first = 0; first < gpu.size() && !m_broken; first += m_slots) {
             const size_t count = std::min(gpu.size() - first, static_cast<size_t>(m_slots));
             if (!Launch(gpu.data() + first, count)) m_broken = true;
@@ -499,6 +507,8 @@ private:
     /** Runs up to m_slots searches in one kernel launch. False on a CUDA error. */
     bool Launch(SearchRequest* const* requests, size_t count);
     bool Upload(const SearchCosts& costs);
+    /** Allocates search slots up to `wanted` (at most m_slots). */
+    bool AddSlots(size_t wanted, std::string& error);
 
     template <typename T>
     bool DeviceAlloc(T*& ptr, size_t count, std::string& error)
@@ -542,14 +552,7 @@ private:
 
     void LaunchKernel(int blocks)
     {
-        const dim3 grid(blocks), block(kBlock);
-        switch (m_viaTargets) {
-        case 1: SearchKernel<1><<<grid, block, 0, m_stream>>>(m_params, d_ruleSets, d_scratch, d_queries, d_results); break;
-        case 3: SearchKernel<3><<<grid, block, 0, m_stream>>>(m_params, d_ruleSets, d_scratch, d_queries, d_results); break;
-        case 7: SearchKernel<7><<<grid, block, 0, m_stream>>>(m_params, d_ruleSets, d_scratch, d_queries, d_results); break;
-        case 15: SearchKernel<15><<<grid, block, 0, m_stream>>>(m_params, d_ruleSets, d_scratch, d_queries, d_results); break;
-        default: SearchKernel<31><<<grid, block, 0, m_stream>>>(m_params, d_ruleSets, d_scratch, d_queries, d_results); break;
-        }
+        SearchKernel<<<blocks, kBlock, 0, m_stream>>>(m_params, d_ruleSets, d_scratch, d_queries, d_results);
     }
 
     const RoutingGrid& m_grid;
@@ -566,7 +569,6 @@ private:
     int m_slots = 0;                       // concurrent searches (one scratch set each)
     std::vector<ScratchParams> m_scratch;  // device pointers, per slot
     ScratchParams* d_scratch = nullptr;
-    int m_viaTargets = 1; // kernel instantiation: >= allowed layers - 1
 
     // Mapped host memory: the kernel reads queries and writes results and paths directly.
     QueryParams *h_queries = nullptr, *d_queries = nullptr;
@@ -616,7 +618,7 @@ bool CudaSearch::Init(std::string& error)
     // Device memory: fixed maps and congestion maps, then as many search
     // slots (one scratch set each) as there are SMs and memory allows.
     const size_t fixedBytes = k * (cells * (sizeof(int2) + sizeof(uint32_t)) + planar * 6); // per rule set
-    const size_t slotBytes = cells * (sizeof(unsigned long long) + 7 * sizeof(uint32_t));
+    const size_t slotBytes = cells * (sizeof(unsigned long long) + 8 * sizeof(uint32_t));
     size_t freeBytes = 0, totalBytes = 0;
     if ((e = cudaMemGetInfo(&freeBytes, &totalBytes)) != cudaSuccess) {
         error = CudaMessage("cudaMemGetInfo", e);
@@ -671,23 +673,8 @@ bool CudaSearch::Init(std::string& error)
         return false;
     }
 
-    for (int slot = 0; slot < m_slots; ++slot) {
-        ScratchParams s{};
-        s.capacity = static_cast<uint32_t>(cells);
-        if (!DeviceAlloc(s.label, cells, error) || !fill(s.label, 0xFF, cells * sizeof(unsigned long long)) ||
-            !DeviceAlloc(s.nextStamp, cells, error) || !fill(s.nextStamp, 0, cells * sizeof(uint32_t)) ||
-            !DeviceAlloc(s.farStamp, cells, error) || !fill(s.farStamp, 0, cells * sizeof(uint32_t)) ||
-            !DeviceAlloc(s.goalStamp, cells, error) || !fill(s.goalStamp, 0, cells * sizeof(uint32_t)) ||
-            !DeviceAlloc(s.list[0], cells, error) || !DeviceAlloc(s.list[1], cells, error) ||
-            !DeviceAlloc(s.list[2], cells, error) || !DeviceAlloc(s.touched, cells, error)) {
-            return false;
-        }
-        m_scratch.push_back(s);
-    }
-    if (!DeviceAlloc(d_scratch, m_scratch.size(), error) ||
-        !upload(d_scratch, m_scratch.data(), m_scratch.size() * sizeof(ScratchParams))) {
-        return false;
-    }
+    // Slots are allocated as batches first need them (most stay small).
+    if (!DeviceAlloc(d_scratch, m_slots, error) || !AddSlots(1, error)) return false;
 
     size_t queryCapacity = 0, resultCapacity = 0;
     m_slotPath = std::min<size_t>(cells, size_t(1) << 16);
@@ -718,14 +705,40 @@ bool CudaSearch::Init(std::string& error)
     for (int l = 0; l < grid.Layers(); ++l)
         for (int d = 0; d < 8; ++d) p.dirFactor[l][d] = factors[l][d];
 
-    int layers = 0;
-    for (int l = 0; l < grid.Layers(); ++l) layers += grid.IsLayerAllowed(l) ? 1 : 0;
-    m_viaTargets = 1;
-    while (m_viaTargets < layers - 1) m_viaTargets = 2 * m_viaTargets + 1;
-
     m_dirty.assign(k, {});
     m_viaDirty.assign(k, {});
     m_fullDirty.assign(k, 1);
+    return true;
+}
+
+bool CudaSearch::AddSlots(size_t wanted, std::string& error)
+{
+    const size_t cells = m_grid.CellCount();
+    while (m_scratch.size() < wanted) {
+        ScratchParams s{};
+        s.capacity = static_cast<uint32_t>(cells);
+        auto fill = [&](void* dst, int value, size_t size) {
+            const cudaError_t err = cudaMemset(dst, value, size);
+            if (err != cudaSuccess) error = CudaMessage("cudaMemset", err);
+            return err == cudaSuccess;
+        };
+        if (!DeviceAlloc(s.label, cells, error) || !fill(s.label, 0xFF, cells * sizeof(unsigned long long)) ||
+            !DeviceAlloc(s.nextStamp, cells, error) || !fill(s.nextStamp, 0, cells * sizeof(uint32_t)) ||
+            !DeviceAlloc(s.farStamp, cells, error) || !fill(s.farStamp, 0, cells * sizeof(uint32_t)) ||
+            !DeviceAlloc(s.goalStamp, cells, error) || !fill(s.goalStamp, 0, cells * sizeof(uint32_t)) ||
+            !DeviceAlloc(s.list[0], cells, error) || !DeviceAlloc(s.list[1], cells, error) ||
+            !DeviceAlloc(s.list[2], cells, error) || !DeviceAlloc(s.touched, cells, error) ||
+            !DeviceAlloc(s.expand, cells, error)) {
+            return false;
+        }
+        const cudaError_t e = cudaMemcpy(d_scratch + m_scratch.size(), &s, sizeof(ScratchParams),
+                                         cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            error = CudaMessage("cudaMemcpy", e);
+            return false;
+        }
+        m_scratch.push_back(s);
+    }
     return true;
 }
 
