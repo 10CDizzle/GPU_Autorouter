@@ -130,8 +130,8 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   validate router output; keep it independent of the grid.
 
 Status (Release, see the `[slow]` test baselines): 100% on Thermal_Camera, ecc83, pic_programmer,
-StickHub; interf_u 108/110; RoyalBlue 47/69; A64 371/411 in ~325 s (bend cost: ~120 s without it,
-but 358 nets). All clearance-clean and connected. Tune with `RouteBoard --bend-cost/--via-cost/
+StickHub; interf_u 108/110; RoyalBlue 47/69; A64 371/411 in ~150 s on an idle machine (~120 s and
+358 nets without the bend cost; timings are noisy under load). All clearance-clean and connected. Tune with `RouteBoard --bend-cost/--via-cost/
 --directions/--no-net-classes`.
 Copper zones are ignored (not obstacles, not connections); blind vias and keeping pre-routes are not
 supported yet.
