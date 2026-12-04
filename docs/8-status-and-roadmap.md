@@ -18,6 +18,7 @@
 | CUDA search back end with batched routing | done; the default when a GPU is present |
 | Desktop app: board view, net highlighting, routing on a worker thread with cancel | done |
 | Command-line routing with statistics and pictures | done |
+| Copper pours: refilled around new copper, connecting their nets; checked independently | done, opt-in (`--pours`) |
 
 ### Results on the sample boards
 
@@ -44,9 +45,10 @@ was kept (not rerouted) is grey; dashed lines are the remaining unrouted connect
 
 ## Known limitations
 
-- **Copper pours (zones) are ignored.** They are neither obstacles nor connections. On real boards,
-  power and ground nets are often connected through pours; the router currently has to route those
-  as tracks, which costs completion on boards like A64 and RoyalBlue.
+- **Pours cost a little completion on dense boards**, so they are off by default. With `--pours`,
+  ground pins under a BGA, where other nets' escape vias perforate the plane, often can't count on
+  the plane and need tracks of their own. Pour shapes aren't regenerated either: the stored fill is
+  only ever cut back, never grown into space that freed up.
 - **Routed copper isn't saved to KiCad yet.** Results are shown in the app and as pictures; writing
   them back into a `.kicad_pcb` (or a Specctra session) is still to do.
 - **Through vias only.** Blind and buried vias (between inner layers only) aren't used.
@@ -61,10 +63,19 @@ was kept (not rerouted) is grey; dashed lines are the remaining unrouted connect
 
 Roughly in order of value:
 
-1. **Copper pours as connections and obstacles.** Treat a net's filled zones as already-connected
-   copper (so pads touching the same pour island don't need tracks) and other nets' pours as
-   obstacles or refillable areas. This is the most likely route to higher completion on real
-   multilayer boards.
+1. ~~**Copper pours**~~ - done, opt-in. Results with pours on vs off (CPU reference):
+
+   | Board | Nets routed (on / off) | Copper saved |
+   |---|---|---|
+   | interf_u | 106 / 110 | 9% |
+   | RoyalBlue | 46 / 48 | 23% |
+   | A64 | 384 / 391 | 5% |
+   | StickHub | 44 / 45 | 25% |
+   | Thermal_Camera, pic_programmer, ecc83 | 100% / 100% | 15-36% |
+
+   The six power nets A64 failed without pours connect through their planes with them. The cost is
+   ground pins under BGAs. A finer model of the plane between vias there (KiCad keeps thin webs) is
+   the next step for pours.
 2. **Write results back** into the `.kicad_pcb` file (new `segment` and `via` items), so routed boards
    can be opened in KiCad.
 3. **Bigger safe GPU batches.** On dense boards batches average 1.1-1.4 nets because most nets'
@@ -76,9 +87,9 @@ Roughly in order of value:
 
 ## Open questions
 
-- Should pours be treated as **fixed** (route around their current fill) or **refillable** (route
-  first, refill afterwards, as KiCad does)? Refillable gives more room, but needs a connectivity
-  check after the refill.
+- *Answered by measurement:* pours are treated as **refillable**. Treating the stored fill as a
+  fixed obstacle made completion collapse (A64 391 -> 240, RoyalBlue 48 -> 9), because the corridors
+  the original tracks used are too narrow to reroute once the pour's clearance is added.
 - Is a **multi-threaded CPU search** worth adding as a middle option for machines without a GPU?
   It would use the same batches the GPU uses.
 

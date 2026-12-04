@@ -148,6 +148,25 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   Negotiated batches only hold nets whose terminal boxes are >= 1 mm apart (letting overlapping nets
   route blind to each other stopped negotiation converging); strict batches only hold nets whose
   windows plus the largest keep-out cannot touch, so the output stays clearance-clean.
+- Copper pours (`use_copper_pours`, default **off**, `RouteBoard --pours`): zones store their current fill as
+  `filled_polygon` islands (`PcbZone::fills`; teardrop zones are flagged and ignored). Pours are
+  *refilled*, never obstacles: other nets route through them. A pour net's pads are grouped by the
+  islands they touch (`PadTouchesFill`); a group's terminals are its pads plus a sparse lattice of
+  island cells (`RoutingGrid::FillCells`), and pour nets search from the group's pads to the tree.
+  Live islands = fill cells not under other nets' halos (+ erosion for zone clearance / min width);
+  pour nets are regrouped by live islands every time they are ripped up, and a pour net split by
+  others is rerouted in the next pass. After routing, `BuildPourCorridors` traces the pour cells
+  that join pads (BFS over live cells, 4-connected) and claims them like tracks, so cutting a
+  corridor is a negotiated conflict and a wall in the strict pass; corridors are never emitted.
+  `RepairPours` reroutes still-split pour nets strictly while that helps. Under BGAs other nets'
+  vias leave no live cells (conservative), so GND balls there need tracks.
+  Checked independently by `PourRefill` (BoardCheck): each stored island rasterised at 0.05 mm minus
+  autorouted copper of other nets (clearance + min width / 2), 4-connected pieces;
+  `IsNetConnected(..., &pours)` counts connections through them.
+  Experiment knobs: `AUTOROUTER_POUR_COST` (history preload on pours: worse), `AUTOROUTER_POUR_DEBUG`.
+  Measured (CPU): on saves 9-36% copper and connects power nets through planes, but completes
+  fewer nets on dense boards (interf_u 106 vs 110, RoyalBlue 46 vs 48, A64 384 vs 391, StickHub
+  44 vs 45), mostly GND balls under BGAs; hence off by default. `[slow][pours]` holds its baselines.
 - Hemmed-in pads (fine pitch, e.g. USB-C at 0.5 mm) get off-grid escape stubs checked exactly with
   `CopperIndex`; pads smaller than a cell get a micro-stub to their nearest cell.
 - `AutorouterCore::DefaultSettingsFor(board)` uses the board's Default net class
@@ -162,8 +181,7 @@ GPU (the default, RTX 4090): interf_u ~6 s vs 18-33 s, A64 ~387/411 in ~27 s, Ro
 moves interf_u between 104 and 110 on either back end, so compare back ends over several runs or
 settings, not one. Timings are noisy under machine load. All clearance-clean and connected. Tune with
 `RouteBoard --bend-cost/--via-cost/--directions/--no-net-classes/--cpu`.
-Copper zones are ignored (not obstacles, not connections); blind vias and keeping pre-routes are not
-supported yet.
+Blind vias and keeping pre-routes are not supported yet; routed copper is not written back to KiCad.
 
 ## Testing
 

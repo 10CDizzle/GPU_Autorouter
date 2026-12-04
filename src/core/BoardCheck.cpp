@@ -196,7 +196,132 @@ std::vector<ClearanceViolation> CheckRoutedClearances(const PcbData& board, cons
     return violations;
 }
 
-bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*>* isolated)
+// --- Refilled pours -------------------------------------------------------------
+
+struct PourRefill::Impl {
+    struct Island {
+        int net = kNoNet, layer = 0;
+        double x0 = 0, y0 = 0, res = 0.05;
+        int w = 0, h = 0;
+        std::vector<int32_t> label; // per pixel: piece within this island, or -1
+        int pieces = 0;
+        BBox box;
+    };
+    std::vector<Island> islands;
+};
+
+namespace {
+/** Pixels (i, j) of a w x h raster whose centres lie inside the polygon (even-odd rule). */
+template <typename Fn>
+void ScanPolygon(const std::vector<Vec2>& poly, double x0, double y0, double res, int w, int h, Fn&& fn)
+{
+    std::vector<double> xs;
+    for (int j = 0; j < h; ++j) {
+        const double cy = y0 + j * res;
+        xs.clear();
+        for (size_t a = 0, b = poly.size() - 1; a < poly.size(); b = a++) {
+            const Vec2 p = poly[a], q = poly[b];
+            if ((p.y > cy) != (q.y > cy)) xs.push_back(p.x + (cy - p.y) * (q.x - p.x) / (q.y - p.y));
+        }
+        std::sort(xs.begin(), xs.end());
+        for (size_t k = 0; k + 1 < xs.size(); k += 2) {
+            const int i0 = std::max(0, static_cast<int>(std::ceil((xs[k] - x0) / res)));
+            const int i1 = std::min(w - 1, static_cast<int>(std::ceil((xs[k + 1] - x0) / res)) - 1);
+            for (int i = i0; i <= i1; ++i) fn(i, j);
+        }
+    }
+}
+} // namespace
+
+PourRefill::PourRefill(const PcbData& board, const ClearanceOfNet& clearanceOf, double resolution)
+    : m_impl(std::make_unique<Impl>())
+{
+    for (const PcbZone& zone : board.GetZones()) {
+        if (zone.isKeepout || zone.isTeardrop || zone.netCode == kNoNet) continue;
+        for (const ZoneFill& fill : zone.fills) {
+            Impl::Island island;
+            island.net = zone.netCode;
+            island.layer = fill.layer;
+            island.res = resolution;
+            island.box = fill.box;
+            island.x0 = fill.box.minX;
+            island.y0 = fill.box.minY;
+            island.w = static_cast<int>(std::ceil(fill.box.Width() / resolution)) + 1;
+            island.h = static_cast<int>(std::ceil(fill.box.Height() / resolution)) + 1;
+            std::vector<int8_t> alive(static_cast<size_t>(island.w) * island.h, 0);
+            ScanPolygon(fill.polygon, island.x0, island.y0, resolution, island.w, island.h,
+                        [&](int i, int j) { alive[static_cast<size_t>(j) * island.w + i] = 1; });
+
+            // Cut out new copper of other nets, with clearance and half the minimum width.
+            auto cut = [&](Vec2 a, Vec2 b, double radius, int net) {
+                const double c = std::max({clearanceOf(zone.netCode), clearanceOf(net), zone.clearance});
+                const double r = radius + c + zone.minThickness * 0.5;
+                const int i0 = std::max(0, static_cast<int>(std::floor((std::min(a.x, b.x) - r - island.x0) / resolution)));
+                const int i1 = std::min(island.w - 1, static_cast<int>(std::ceil((std::max(a.x, b.x) + r - island.x0) / resolution)));
+                const int j0 = std::max(0, static_cast<int>(std::floor((std::min(a.y, b.y) - r - island.y0) / resolution)));
+                const int j1 = std::min(island.h - 1, static_cast<int>(std::ceil((std::max(a.y, b.y) + r - island.y0) / resolution)));
+                for (int j = j0; j <= j1; ++j) {
+                    for (int i = i0; i <= i1; ++i) {
+                        const Vec2 p{island.x0 + i * resolution, island.y0 + j * resolution};
+                        if (DistancePointToSegment(p, a, b) < r) alive[static_cast<size_t>(j) * island.w + i] = 0;
+                    }
+                }
+            };
+            BBox reach = fill.box;
+            reach.Inflate(2.0); // more than any clearance + width
+            auto nearIsland = [&](Vec2 a, Vec2 b) {
+                return std::max(a.x, b.x) >= reach.minX && std::min(a.x, b.x) <= reach.maxX &&
+                       std::max(a.y, b.y) >= reach.minY && std::min(a.y, b.y) <= reach.maxY;
+            };
+            for (const PcbTrack& t : board.GetTracks()) {
+                if (!t.autorouted || t.netCode == zone.netCode || t.layer != fill.layer) continue;
+                if (!nearIsland(t.start, t.end)) continue;
+                cut(t.start, t.end, t.width * 0.5, t.netCode);
+            }
+            for (const PcbVia& v : board.GetVias()) {
+                if (!v.autorouted || v.netCode == zone.netCode || !IsOnLayer(v.Layers(), fill.layer)) continue;
+                if (!reach.Contains(v.pos)) continue;
+                cut(v.pos, v.pos, v.diameter * 0.5, v.netCode);
+            }
+
+            // Pieces: 4-connected components of what is left.
+            island.label.assign(alive.size(), -1);
+            std::vector<size_t> stack;
+            for (size_t start = 0; start < alive.size(); ++start) {
+                if (!alive[start] || island.label[start] >= 0) continue;
+                const int id = island.pieces++;
+                island.label[start] = id;
+                stack.assign(1, start);
+                while (!stack.empty()) {
+                    const size_t p = stack.back();
+                    stack.pop_back();
+                    const int i = static_cast<int>(p % island.w), j = static_cast<int>(p / island.w);
+                    const int ni[4] = {i - 1, i + 1, i, i}, nj[4] = {j, j, j - 1, j + 1};
+                    for (int k = 0; k < 4; ++k) {
+                        if (ni[k] < 0 || nj[k] < 0 || ni[k] >= island.w || nj[k] >= island.h) continue;
+                        const size_t q = static_cast<size_t>(nj[k]) * island.w + ni[k];
+                        if (alive[q] && island.label[q] < 0) {
+                            island.label[q] = id;
+                            stack.push_back(q);
+                        }
+                    }
+                }
+            }
+            m_impl->islands.push_back(std::move(island));
+        }
+    }
+}
+
+PourRefill::~PourRefill() = default;
+
+size_t PourRefill::PieceCount() const
+{
+    size_t n = 0;
+    for (const auto& island : m_impl->islands) n += static_cast<size_t>(island.pieces);
+    return n;
+}
+
+bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*>* isolated, const PourRefill* pours)
 {
     if (isolated) isolated->clear();
     const auto items = CollectCopper(board, netCode);
@@ -204,7 +329,16 @@ bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*
     for (const auto& item : items) padCount += item.kind == CopperItem::Kind::Pad;
     if (padCount < 2) return true;
 
-    std::vector<int> parent(items.size());
+    // Nodes: the net's items, then the pieces of its refilled pours.
+    std::vector<size_t> pieceBase;
+    size_t nodes = items.size();
+    if (pours) {
+        for (const auto& island : pours->Data().islands) {
+            pieceBase.push_back(nodes);
+            if (island.net == netCode) nodes += static_cast<size_t>(island.pieces);
+        }
+    }
+    std::vector<int> parent(nodes);
     std::iota(parent.begin(), parent.end(), 0);
     auto find = [&](int i) {
         while (parent[i] != i) i = parent[i] = parent[parent[i]];
@@ -217,6 +351,42 @@ bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*
             if (j <= i || !(items[i].layers & items[j].layers)) return;
             if (Gap(items[i], items[j]) <= 1e-6) parent[find(i)] = find(j);
         });
+    }
+
+    // An item touches a pour piece where piece pixels lie in its copper.
+    if (pours) {
+        const auto& islands = pours->Data().islands;
+        for (size_t k = 0; k < islands.size(); ++k) {
+            const auto& island = islands[k];
+            if (island.net != netCode || island.pieces == 0) continue;
+            for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+                const CopperItem& item = items[i];
+                if (!IsOnLayer(item.layers, island.layer)) continue;
+                const BBox& b = item.box;
+                if (b.maxX < island.box.minX || island.box.maxX < b.minX || b.maxY < island.box.minY ||
+                    island.box.maxY < b.minY) {
+                    continue;
+                }
+                const double grow = island.res;
+                const int i0 = std::max(0, static_cast<int>(std::floor((b.minX - grow - island.x0) / island.res)));
+                const int i1 = std::min(island.w - 1, static_cast<int>(std::ceil((b.maxX + grow - island.x0) / island.res)));
+                const int j0 = std::max(0, static_cast<int>(std::floor((b.minY - grow - island.y0) / island.res)));
+                const int j1 = std::min(island.h - 1, static_cast<int>(std::ceil((b.maxY + grow - island.y0) / island.res)));
+                for (int jj = j0; jj <= j1; ++jj) {
+                    for (int ii = i0; ii <= i1; ++ii) {
+                        const int piece = island.label[static_cast<size_t>(jj) * island.w + ii];
+                        if (piece < 0) continue;
+                        const Vec2 p{island.x0 + ii * island.res, island.y0 + jj * island.res};
+                        const bool inside = item.kind == CopperItem::Kind::Pad
+                                                ? item.pad->Contains(p, grow)
+                                                : DistancePointToSegment(p, item.a, item.b) <= item.radius + grow;
+                        if (inside) {
+                            parent[find(i)] = find(static_cast<int>(pieceBase[k] + piece));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Pad count per group; the largest group is "the net".

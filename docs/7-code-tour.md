@@ -40,7 +40,7 @@ The test executable links only the core libraries, so a violation breaks the bui
 | `PathSearch.h/.cpp` | The `PathSearch` interface, `SearchCosts`, the CPU `AStarSearch`, `CreatePathSearch()` |
 | `CudaSearch.h/.cu` | The GPU back end (compiled only when CUDA is found) |
 | `GridRouter.h/.cpp` | Negotiated congestion: jobs per net, batches, halos, rip-up, strict pass, emitting tracks |
-| `BoardCheck.h/.cpp` | Independent clearance and connectivity checks; `CopperIndex` for exact gap queries |
+| `BoardCheck.h/.cpp` | Independent clearance and connectivity checks; `PourRefill` (pours refilled around new copper); `CopperIndex` for exact gap queries |
 | `SvgExport.h/.cpp` | Board -> SVG picture (used by `RouteBoard`) |
 | `AutorouterCore.h/.cpp` | The facade: load a file, `DefaultSettingsFor(board)`, `Route(settings, nets)` |
 
@@ -103,6 +103,7 @@ inline-board test in `tests/PcbParserTests.cpp` with a hand-computed expectation
 | `RoutingTests.cpp` | synthetic boards with known answers; full routes of every sample board (`[slow]`) |
 | `BoardCheckTests.cpp` | the checker itself |
 | `CudaSearchTests.cpp` | GPU search vs CPU A\* (`[cuda]`) |
+| `PourTests.cpp` | pour fills, pad-to-pour contact, the refill check, routing through pours (`[pours]`) |
 | `TestBoards.h/.cpp` | finding the sample boards; `LoadBoardCached()` (Catch2 re-runs a test per section, so boards are parsed once) |
 
 ---

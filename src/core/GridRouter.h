@@ -48,12 +48,23 @@ private:
         int code = 0;
         std::unordered_map<uint32_t, EscapeStub> escapes; // terminal cell -> stub
         std::vector<EscapeStub> usedStubs;
-        std::vector<std::vector<uint32_t>> terminals; // per pad: cells to connect to
-        std::vector<Vec2> padCenters;
-        std::vector<char> unreachable;                // per pad: proven unreachable from the root (fixed obstacles)
+        // Terminal groups: a pad, or (with copper pours) pads joined by pour
+        // islands of the net. Connecting the groups connects the net.
+        std::vector<std::vector<uint32_t>> terminals; // per group: cells to connect to (pads, islands)
+        std::vector<Vec2> padCenters;                 // per group: its first pad
+        std::vector<std::vector<Vec2>> groupPads;     // per group: all its pads' centres
+        std::vector<std::vector<uint32_t>> sourceCells; // pour nets, per group: its pads' cells (searches start there)
+        bool hasPours = false;                        // some group includes pour islands
+        std::vector<const ZoneFill*> pourFills;       // this net's pour islands as filled in the file
+        std::vector<std::vector<uint32_t>> padTerminals; // per pad: its cells (incl. escape cells)
+        std::vector<Vec2> padPositions;               // per pad
+        std::vector<char> unreachable;                // per group: proven unreachable from the root (fixed obstacles)
         double span = 0.0;                            // half-perimeter of pad bounding box
         BBox terminalBox;                             // bounding box of all terminal cell centres
         std::vector<std::vector<uint32_t>> paths;     // routed connections
+        // Pour nets: where the pour itself joins pads to the rest of the net.
+        // Claimed like tracks (others must negotiate to cut them), never emitted.
+        std::vector<std::vector<uint32_t>> corridors;
         int ruleSet = 0;                              // index into m_grid's rule sets
         NetRules rules;
         std::vector<std::vector<uint32_t>> halo;      // per rule set: cells counted in m_usage[k]
@@ -62,6 +73,9 @@ private:
     };
 
     void PrepareJobs(const std::vector<int>& netCodes);
+    /** Fills job.terminals etc.: one group per pad, merged where pads share a pour island. */
+    void BuildTerminalGroups(NetJob& job, const std::vector<const PcbPad*>& pads,
+                             std::vector<std::vector<uint32_t>>& padTerminals);
     /** True if the pad's own cells cannot reach open space (fixed obstacles only). */
     bool IsHemmedIn(int rs, int net, const std::vector<uint32_t>& cells) const;
     void AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob& job, std::vector<uint32_t>& terminals);
@@ -88,6 +102,39 @@ private:
     void FinishSearches(NetSearch& state, SearchRequest* requests, double searchMs);
     /** Length of a path along its cell centres (mm). */
     double PathLength(const std::vector<uint32_t>& path) const;
+    /**
+     * Pours give way to new copper when refilled. Recomputes each pour net's
+     * islands without everything other nets added and reroutes (strictly) the
+     * pour nets they no longer connect, until nothing changes.
+     */
+    void RepairPours();
+    /** Traces the corridors through a pour net's surviving islands that join its pads. */
+    void BuildPourCorridors(NetJob& job);
+    /** After routing a net: its corridors (pour nets), then its keep-outs. */
+    void Settle(NetJob& job)
+    {
+        BuildPourCorridors(job);
+        ClaimHalo(job);
+    }
+    /** Regroups a pour net's pads by the islands that survive the other nets' routing. */
+    void RegroupByLivePours(NetJob& job);
+    /** True if the net's pads are not all connected through its paths and surviving islands. */
+    bool PourNetSplit(const NetJob& job) const;
+    /**
+     * Cells of the net's pour islands that survive a refill around the other
+     * nets' routing (their keep-out halos), as a per-cell mask.
+     */
+    std::vector<uint8_t> LivePourCells(const NetJob& job) const;
+    /**
+     * Groups the net's pads by what connects them on the grid: live pour
+     * cells, and (if `withPaths`) the net's routed paths and stubs. Returns
+     * the group of each pad (pads without cells get their own).
+     */
+    std::vector<size_t> ConnectedPadGroups(const NetJob& job, const std::vector<uint8_t>& live, bool withPaths,
+                                           std::vector<int32_t>* cellGroup = nullptr) const;
+    /** Shortest distance between the pads of two terminal groups. */
+    static double GroupDistance(const NetJob& job, size_t a, size_t b);
+
     /**
      * Routes the nets together: each step searches for one or more pads of
      * every unfinished net, all in one PathSearch::FindPaths batch.

@@ -2,7 +2,7 @@
 //
 //   RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]
 //              [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions] [--no-net-classes]
-//              [--gpu|--cpu]
+//              [--gpu|--cpu] [--pours|--no-pours]
 //
 // Prints a summary of the board, routes every routable net with the board's
 // own design rules, checks the result (clearance + connectivity) and writes
@@ -27,7 +27,7 @@ int Usage()
 {
     std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n"
                  "                  [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions]\n"
-                 "                  [--no-net-classes] [--gpu|--cpu]\n";
+                 "                  [--no-net-classes] [--gpu|--cpu] [--pours|--no-pours]\n";
     return 2;
 }
 
@@ -50,6 +50,7 @@ int main(int argc, char** argv)
     double viaCost = -1, bendCost = -1, wrongWay = -1;
     int directions = -1; // -1: keep the default, 0: off, 1: on
     bool netClasses = true;
+    int poursOption = -1; // -1: keep the default, 0: off, 1: on
     SearchBackend backend = SearchBackend::Auto; // the GPU if there is one
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -65,6 +66,8 @@ int main(int argc, char** argv)
         else if (arg == "--no-net-classes") netClasses = false;
         else if (arg == "--gpu") backend = SearchBackend::Cuda;
         else if (arg == "--cpu") backend = SearchBackend::Cpu;
+        else if (arg == "--no-pours") poursOption = 0;
+        else if (arg == "--pours") poursOption = 1;
         else return Usage();
     }
 
@@ -80,13 +83,16 @@ int main(int argc, char** argv)
     const std::vector<int> nets = board.GetRoutableNetCodes();
     const DesignRules& rules = board.GetDesignRules();
     const BBox outline = board.GetOutlineBoundingBox();
+    size_t fillIslands = 0;
+    for (const auto& z : board.GetZones()) fillIslands += z.fills.size();
     std::string layerNames;
     for (const auto& l : board.GetCopperLayerNames()) layerNames += (layerNames.empty() ? "" : " ") + l;
     std::cout << "Board:   " << name << "\n"
               << "Layers:  " << board.GetCopperLayerCount() << " (" << layerNames << ")\n"
               << "Size:    " << (outline.IsValid() ? Fmt("%.1f x %.1f mm", outline.Width(), outline.Height()) : "no outline") << "\n"
               << "Items:   " << board.GetPads().size() << " pads, " << board.GetTracks().size() << " tracks, "
-              << board.GetVias().size() << " vias, " << board.GetZones().size() << " zones\n"
+              << board.GetVias().size() << " vias, " << board.GetZones().size() << " zones (" << fillIslands
+              << " filled islands)\n"
               << "Nets:    " << board.GetNets().size() << " declared, " << nets.size() << " routable\n"
               << "Rules:   " << Fmt("track %.3f, clearance %.3f, via %.3f/%.3f mm", rules.trackWidth, rules.clearance,
                                     rules.viaDiameter, rules.viaDrill)
@@ -113,6 +119,7 @@ int main(int argc, char** argv)
     if (directions >= 0) settings.preferred_directions = directions == 1;
     settings.use_net_classes = netClasses;
     settings.search_backend = backend;
+    if (poursOption >= 0) settings.use_copper_pours = poursOption == 1;
     settings.progress_callback = [](const std::string& msg) { std::cout << "  " << msg << "\n"; };
     const bool onGpu = backend != SearchBackend::Cpu && haveGpu;
     std::cout << "Routing: " << nets.size() << " nets, grid " << Fmt("%.3f", settings.grid_pitch) << " mm, "
@@ -126,11 +133,14 @@ int main(int argc, char** argv)
     for (const auto& v : CheckRoutedClearances(board, clearanceOf)) {
         (v.atPadEntry ? padEntry : violations)++;
     }
+    // Pours connect through what a refill would leave of them (checked independently).
+    std::unique_ptr<PourRefill> pours;
+    if (settings.use_copper_pours) pours = std::make_unique<PourRefill>(board, clearanceOf);
     std::vector<int> unrouted = result.failed_nets;
     for (int code : nets) {
         bool failed = false;
         for (int f : result.failed_nets) failed |= (f == code);
-        if (!failed && !IsNetConnected(board, code)) {
+        if (!failed && !IsNetConnected(board, code, nullptr, pours.get())) {
             ++disconnected;
             unrouted.push_back(code);
         }
@@ -139,6 +149,20 @@ int main(int argc, char** argv)
     std::cout << "Result:  " << result.message << Fmt(" (%.1f%%) in %.2f s", pct, result.time_ms / 1000.0) << "\n"
               << "Check:   " << violations << " clearance violations, " << padEntry << " pad-entry exceptions, "
               << disconnected << " routed nets not connected\n";
+    if (!result.failed_nets.empty()) {
+        std::string names;
+        for (int code : result.failed_nets) names += (names.empty() ? "" : ", ") + board.GetNetName(code);
+        std::cout << "Failed:  " << names << "\n";
+    }
+    if (std::getenv("AUTOROUTER_POUR_DEBUG")) {
+        for (int code : unrouted) {
+            std::vector<const PcbPad*> isolated;
+            IsNetConnected(board, code, &isolated, pours.get());
+            std::string list;
+            for (const PcbPad* p : isolated) list += " " + p->footprintRef + "." + p->number + Fmt("@(%.2f,%.2f)", p->pos.x, p->pos.y);
+            std::cout << "  " << board.GetNetName(code) << " isolated:" << list << "\n";
+        }
+    }
 
     const RoutingStats& st = result.stats;
     std::cout << "Phases:  " << Fmt("grid %.0f ms, prepare %.0f ms, negotiate %.0f ms, ", st.grid_ms, st.prepare_ms, st.negotiate_ms)

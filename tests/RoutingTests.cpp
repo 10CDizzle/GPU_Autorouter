@@ -106,14 +106,24 @@ void CheckResult(const PcbData& board, const RoutingResult& result, int netsRequ
     if (padEntry > 0) WARN(padEntry << " pad-entry clearance exceptions");
 }
 
-void CheckConnected(const PcbData& board, const std::vector<int>& nets, const RoutingResult& result)
+/**
+ * Every net not reported as failed is connected. With `settings` using copper
+ * pours, connections through what a refill leaves of the pours count too.
+ */
+void CheckConnected(const PcbData& board, const std::vector<int>& nets, const RoutingResult& result,
+                    const RoutingSettings* settings = nullptr)
 {
+    std::unique_ptr<PourRefill> pours;
+    if (settings && settings->use_copper_pours) {
+        pours = std::make_unique<PourRefill>(
+            board, [&](int net) { return RulesForNet(board, *settings, net).clearance; });
+    }
     for (int code : nets) {
         const bool failed = std::find(result.failed_nets.begin(), result.failed_nets.end(), code) !=
                             result.failed_nets.end();
         if (failed) continue;
         std::vector<const PcbPad*> isolated;
-        const bool connected = IsNetConnected(board, code, &isolated);
+        const bool connected = IsNetConnected(board, code, &isolated, pours.get());
         std::ostringstream pads;
         for (const PcbPad* pad : isolated) {
             pads << " " << pad->footprintRef << "." << pad->number << " @(" << pad->pos.x << "," << pad->pos.y
@@ -395,7 +405,7 @@ TEST_CASE("Route: Thermal_Camera, all nets", "[core][routing][boards]")
     RoutingResult result = core.Route(settings, nets);
 
     CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
-    CheckConnected(*core.getPcbData(), nets, result);
+    CheckConnected(*core.getPcbData(), nets, result, &settings);
     CHECK_FALSE(progress.empty());
     // Name the failures, with their pads, to make regressions easy to inspect.
     std::ostringstream failed;
@@ -421,7 +431,7 @@ RoutingResult RouteSampleBoard(const std::string& relative, AutorouterCore& core
     settings.search_backend = SearchBackend::Cpu; // the reference: deterministic
     RoutingResult result = core.Route(settings, nets);
     CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
-    CheckConnected(*core.getPcbData(), nets, result);
+    CheckConnected(*core.getPcbData(), nets, result, &settings);
     return result;
 }
 } // namespace
@@ -457,7 +467,7 @@ TEST_CASE("Route: a board without nets has nothing to do", "[core][routing][boar
 // Full routes of every sample board. Hidden by default ([.]) because the
 // large boards take minutes in a Debug build; run with "[slow]" in Release.
 namespace {
-void RouteEverySampleBoard(SearchBackend backend, const std::map<std::string, int>& baseline)
+void RouteEverySampleBoard(SearchBackend backend, const std::map<std::string, int>& baseline, bool pours = false)
 {
     for (const auto& path : DiscoverPcbFiles()) {
         SECTION(BoardTestName(path))
@@ -470,9 +480,10 @@ void RouteEverySampleBoard(SearchBackend backend, const std::map<std::string, in
 
             RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
             settings.search_backend = backend;
+            settings.use_copper_pours = pours;
             RoutingResult result = core.Route(settings, nets);
             CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
-            CheckConnected(*core.getPcbData(), nets, result);
+            CheckConnected(*core.getPcbData(), nets, result, &settings);
             WARN(BoardTestName(path) << ": " << result.message << " in " << result.time_ms / 1000.0 << " s");
 
             const std::string stem = std::filesystem::u8path(path).stem().u8string();
@@ -516,4 +527,15 @@ TEST_CASE("Route: every sample board on the GPU", "[.][slow][routing][boards][cu
         {"RoyalBlue54L-Feather", 46}, {"unroutable", 2},       {"no_nets", 0},
         {"empty_board", 0},
     });
+}
+
+TEST_CASE("Route: every sample board with copper pours", "[.][slow][routing][boards][pours]")
+{
+    // CPU reference with pours on; connectivity is checked through the refilled pours.
+    RouteEverySampleBoard(SearchBackend::Cpu, {
+        {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 384}, {"ecc83-pp", 9},
+        {"pic_programmer", 34}, {"StickHub", 44},              {"interf_u", 106},
+        {"RoyalBlue54L-Feather", 46}, {"unroutable", 2},       {"no_nets", 0},
+        {"empty_board", 0},
+    }, /*pours=*/true);
 }

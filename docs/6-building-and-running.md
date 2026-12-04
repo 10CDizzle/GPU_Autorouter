@@ -76,6 +76,7 @@ The **Autorouter dialog** has four tabs:
 
 - **General** - which nets to route, and the number of negotiation passes;
 - **Sizes & Clearances** - rules for nets in the Default class; whether other net classes use their own rules;
+  whether to use the board's copper pours (off by default);
 - **Layers** - which copper layers may be used;
 - **Advanced** - grid pitch, via cost, bend cost, preferred layer directions (experimental),
   and **Search on the GPU** (on by default when a GPU is available).
@@ -126,6 +127,7 @@ result, the independent check, where the time went, and the search effort.
 | `--directions` / `--no-directions` | preferred layer directions (default off) |
 | `--wrong-way F` | cost factor against a layer's direction (default 1.5) |
 | `--no-net-classes` | route every net with the Default class rules |
+| `--pours` / `--no-pours` | use the board's copper pours to connect their nets (default off) |
 | `--gpu` / `--cpu` | force the search back end (default: GPU if available) |
 
 **Exit codes:** 0 = success, 1 = the board could not be loaded, 2 = bad arguments,
@@ -166,6 +168,8 @@ automatically. Then add its baseline to the `[slow]` test in `tests/RoutingTests
 | `AUTOROUTER_CUDA_DELTA=P` | GPU band width in grid pitches (default 32) |
 | `AUTOROUTER_BATCH_SEPARATION=mm` | experiment: spacing between nets in a batch (negative = ignore overlap) |
 | `AUTOROUTER_SPECULATIVE_REACH=f` | experiment: search several pads per net per step (0 = off) |
+| `AUTOROUTER_POUR_COST=h` | experiment: extra cost for crossing a pour (it lowered completion) |
+| `AUTOROUTER_POUR_DEBUG=1` | print the pads a split pour net leaves isolated |
 
 ---
 

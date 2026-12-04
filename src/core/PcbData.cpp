@@ -235,6 +235,30 @@ void PcbData::AddPad(const PcbPad& pad)
     m_itemBox.Expand(pad.GetBoundingBox());
 }
 
+bool PadTouchesFill(const PcbPad& pad, const ZoneFill& fill)
+{
+    if (!IsOnLayer(pad.layers, fill.layer)) return false;
+    const BBox padBox = pad.GetBoundingBox();
+    if (padBox.maxX < fill.box.minX || fill.box.maxX < padBox.minX || padBox.maxY < fill.box.minY ||
+        fill.box.maxY < padBox.minY) {
+        return false;
+    }
+    const std::vector<Vec2> poly = pad.GetPolygon();
+    for (const Vec2& p : poly) {
+        if (PointInPolygon(p, fill.polygon)) return true;
+    }
+    constexpr double kTouch = 1e-3; // mm
+    for (size_t i = 0, j = fill.polygon.size() - 1; i < fill.polygon.size(); j = i++) {
+        const Vec2 a = fill.polygon[j], b = fill.polygon[i];
+        if (std::max(a.x, b.x) < padBox.minX - kTouch || std::min(a.x, b.x) > padBox.maxX + kTouch ||
+            std::max(a.y, b.y) < padBox.minY - kTouch || std::min(a.y, b.y) > padBox.maxY + kTouch) {
+            continue;
+        }
+        if (DistanceSegmentToPolygon(a, b, poly) <= kTouch) return true;
+    }
+    return false;
+}
+
 void PcbData::AddZone(const PcbZone& zone)
 {
     m_zones.push_back(zone);

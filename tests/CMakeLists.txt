@@ -11,6 +11,7 @@ add_executable(AutorouterTests
     BoardCheckTests.cpp
     JsonTests.cpp
     CudaSearchTests.cpp
+    PourTests.cpp
 )
 
 # Absolute path of the sample boards, so tests run from any directory.

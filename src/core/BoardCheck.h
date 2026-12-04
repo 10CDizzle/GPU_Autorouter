@@ -41,11 +41,38 @@ std::vector<ClearanceViolation> CheckRoutedClearances(const PcbData& board, doub
                                                       double tolerance = 0.005);
 
 /**
- * True if all pads of the net are joined into one piece by its tracks, vias
- * and overlapping pads. Copper zones are ignored. If `isolated` is given it
- * receives the pads outside the largest connected group.
+ * The board's copper pours as a refill would leave them after routing: each
+ * fill island stored in the file, minus everything autorouted of other nets
+ * grown by the pair clearance (or the zone's, if larger) and half the zone's
+ * minimum copper width, split into the pieces that remain connected.
+ * Rasterised at `resolution` mm with its own geometry - independent of the
+ * router's grid. (Copper that was already there is cut out of the stored fill.)
  */
-bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*>* isolated = nullptr);
+class PourRefill {
+public:
+    PourRefill(const PcbData& board, const ClearanceOfNet& clearanceOf, double resolution = 0.05);
+    ~PourRefill();
+    PourRefill(const PourRefill&) = delete;
+    PourRefill& operator=(const PourRefill&) = delete;
+
+    /** Number of separate pour pieces after the refill (for reports and tests). */
+    size_t PieceCount() const;
+
+    struct Impl;
+    const Impl& Data() const { return *m_impl; }
+
+private:
+    std::unique_ptr<Impl> m_impl;
+};
+
+/**
+ * True if all pads of the net are joined into one piece by its tracks, vias
+ * and overlapping pads, and - if `pours` is given - by the pieces of its
+ * refilled pours. Without `pours`, copper zones are ignored. If `isolated`
+ * is given it receives the pads outside the largest connected group.
+ */
+bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*>* isolated = nullptr,
+                    const PourRefill* pours = nullptr);
 
 /**
  * Spatial index over the copper of a board (pads, tracks, vias) for exact

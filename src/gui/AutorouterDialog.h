@@ -44,5 +44,6 @@ private:
     wxCheckBox* m_netClassesCheck;
     wxCheckBox* m_directionsCheck;
     wxCheckBox* m_gpuCheck;
+    wxCheckBox* m_poursCheck;
     wxCheckListBox* m_layerListBox;
 };

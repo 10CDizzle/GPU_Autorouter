@@ -96,7 +96,7 @@ everywhere, KiCad's coordinate frame, one canonical board model). See
 | **Negotiation passes** | Routing several times costs time | The GPU makes passes cheap; the default is 15 |
 | **GPU results vary between runs** | Not bit-for-bit repeatable | The CPU path is deterministic and is the test reference; GPU completion lies within the CPU's own sensitivity range |
 | **Windows-first build** | Linux/macOS aren't tested yet | Core and tools are plain C++17 and CMake; only the build scripts and GUI testing are Windows-specific today |
-| **Copper pours ignored (for now)** | Nets meant to connect through a plane must be routed as tracks, and pours are not obstacles | It's the top item on the [roadmap](8-status-and-roadmap.md) |
+| **Pours are opt-in** | By default, nets meant to connect through a plane are routed as tracks (KiCad's refill still makes a valid board) | With `--pours` the planes do the connecting and the copper drops 10-35%, at a cost of a few nets on dense boards ([details](2-how-it-works.md#copper-pours-optional)) |
 
 ---
 

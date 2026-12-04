@@ -45,6 +45,20 @@ struct RoutingSettings {
      */
     bool use_net_classes = true;
 
+    /**
+     * Use the board's copper pours. Pours are refilled after routing, as in
+     * KiCad: other nets route through them freely and the pour gives way. A
+     * pour connects the pads of its net that end up on the same island, so
+     * they need no tracks between them, and routes may end anywhere on it
+     * (e.g. a via into a ground plane). After routing, the islands are
+     * recomputed without everything new of other nets; pour nets they no
+     * longer connect are rerouted. When false, pours are ignored entirely
+     * (pour nets are joined with tracks; KiCad's refill still works).
+     * Off by default: it saves 10-35% of the copper but, measured on the
+     * sample boards, completes a few nets fewer on the dense ones.
+     */
+    bool use_copper_pours = false;
+
     /** Extra cost of a via, expressed as millimetres of track. */
     double via_cost = 1.0;
 

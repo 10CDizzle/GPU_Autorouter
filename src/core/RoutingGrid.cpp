@@ -184,8 +184,8 @@ void RoutingGrid::RasterizeRuleSet(const PcbData& board, const RoutingSettings& 
         });
     }
 
-    // Keepout areas. Ordinary copper pours are ignored: they are refilled
-    // around tracks, and the router connects pads with tracks only.
+    // Keepout areas. Copper pours are not obstacles: they are refilled around
+    // new copper (GridRouter checks they still connect what they should).
     for (const PcbZone& zone : board.GetZones()) {
         if (!zone.isKeepout || zone.outline.size() < 3) continue;
         BBox box;
@@ -202,6 +202,37 @@ void RoutingGrid::RasterizeRuleSet(const PcbData& board, const RoutingSettings& 
             if (zone.keepoutVias && edge <= rules.via_diameter * 0.5) MarkVia(rs, x, y, kBlocked);
         });
     }
+}
+
+std::vector<uint32_t> RoutingGrid::FillCells(const ZoneFill& fill, int rs, int net, int stride) const
+{
+    std::vector<uint32_t> cells;
+    const int layer = fill.layer;
+    if (layer < 0 || layer >= m_nl || !IsLayerAllowed(layer)) return cells;
+    stride = std::max(1, stride);
+    // Inside cells, as a mask over the island's box, so edge cells can be found.
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    NearestCell({fill.box.minX, fill.box.minY}, x0, y0);
+    NearestCell({fill.box.maxX, fill.box.maxY}, x1, y1);
+    const int w = x1 - x0 + 3, h = y1 - y0 + 3; // one-cell border
+    std::vector<char> inside(static_cast<size_t>(w) * h, 0);
+    ForCellsInPolygon(fill.polygon, fill.box, [&](int x, int y) {
+        if (x >= x0 - 1 && x <= x1 + 1 && y >= y0 - 1 && y <= y1 + 1) inside[(y - y0 + 1) * w + (x - x0 + 1)] = 1;
+    });
+    for (int y = y0 - 1; y <= y1 + 1; ++y) {
+        for (int x = x0 - 1; x <= x1 + 1; ++x) {
+            if (x < 0 || y < 0 || x >= m_nx || y >= m_ny || !inside[(y - y0 + 1) * w + (x - x0 + 1)]) continue;
+            bool keep = (x % stride == 0 && y % stride == 0);
+            if (!keep) { // edge cell: a 4-neighbour is outside the island
+                const int mx = x - x0 + 1, my = y - y0 + 1;
+                keep = !inside[my * w + mx - 1] || !inside[my * w + mx + 1] || !inside[(my - 1) * w + mx] ||
+                       !inside[(my + 1) * w + mx];
+            }
+            const uint32_t cell = Index(x, y, layer);
+            if (keep && TrackPassable(rs, net, cell)) cells.push_back(cell);
+        }
+    }
+    return cells;
 }
 
 void RoutingGrid::RasterizeOutline(const PcbData& board, int rs)

@@ -85,6 +85,17 @@ private:
     double CornerRadius() const;
 };
 
+/** One island of a zone's copper fill on one layer, as stored in the file. */
+struct ZoneFill {
+    int layer = 0;
+    /**
+     * The island outline. KiCad stores fills "fractured": holes are joined to
+     * the outline by zero-width slits, so the even-odd rule gives the area.
+     */
+    std::vector<Vec2> polygon;
+    BBox box;
+};
+
 struct PcbZone {
     int netCode = kNoNet;
     LayerMask layers = 0;
@@ -92,7 +103,23 @@ struct PcbZone {
     bool isKeepout = false;
     bool keepoutTracks = false;
     bool keepoutVias = false;
+    /** A teardrop (KiCad 7+): a fillet where a track meets a pad, stored as a zone. Not a pour. */
+    bool isTeardrop = false;
+    /**
+     * The fill stored in the file (empty if never filled). It already keeps
+     * clear of the copper that was there when it was filled; new copper of
+     * other nets cuts it further when the pour is refilled.
+     */
+    std::vector<ZoneFill> fills;
+    double clearance = 0.0;        // the zone's own clearance to other nets (0 = net class only)
+    double minThickness = 0.2;     // narrowest copper a refill keeps (mm)
 };
+
+/**
+ * True if the pad's copper touches the fill island (on a layer they share):
+ * how pads connect to a pour, directly or through thermal-relief spokes.
+ */
+bool PadTouchesFill(const PcbPad& pad, const ZoneFill& fill);
 
 /** The board's default net class rules (millimetres). */
 struct DesignRules {

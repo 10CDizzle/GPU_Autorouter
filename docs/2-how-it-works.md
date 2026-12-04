@@ -162,6 +162,39 @@ suite runs it on every sample board.
 
 ---
 
+## Copper pours (optional)
+
+**Files:** `src/core/GridRouter.cpp` (`BuildTerminalGroups`, `RegroupByLivePours`,
+`BuildPourCorridors`, `RepairPours`), `src/core/BoardCheck.cpp` (`PourRefill`)
+
+A **pour** (or zone) is a filled copper area of one net, typically ground. With pours turned on
+(`RouteBoard --pours`, or the checkbox in the app's Autorouter dialog), the router treats them the
+way KiCad does: a pour is **refilled** around new copper. Other nets may route straight through
+it, and the pour gives way, keeping its clearance from them. Working with that means four things:
+
+1. **Pads on the same island start out connected.** Each island of a pour's stored fill joins the
+   pads it touches (directly, or through thermal-relief spokes). The router only connects the
+   resulting groups, and a route may end anywhere on a pour: a via dropped into a ground plane next
+   to a pad connects that pad.
+2. **What survives is recomputed as routing goes.** An island minus everything other nets have added
+   (with clearance) can split. Whenever a pour net is rerouted, its pads are regrouped by the pieces
+   that survive. A pour net that other nets have split is rerouted in the next pass, like a net in
+   conflict.
+3. **The pour's own connections are protected.** After a pour net routes, the router traces the
+   **corridors** through the pour that actually join its pads, and claims them like tracks. Another
+   net that wants to cut one has to negotiate for it, and in the strict pass it cannot. The corridors
+   are never drawn as tracks: the pour itself is the copper.
+4. **The checker refills independently.** `PourRefill` rasterises each island at 0.05 mm, cuts out
+   the new copper of other nets (clearance plus half the zone's minimum width), and checks
+   connectivity through the pieces that remain, without using the router's grid.
+
+Teardrops (the small fillets KiCad 7+ stores as zones) belong to the old routing and are ignored.
+
+Pours are **off by default**. Measured on the sample boards, they save 9-36% of the copper and
+connect power nets through their planes, but they complete a few nets fewer on the dense boards.
+The losses are mostly ground pins under BGAs, where other nets' vias leave no plane copper the
+router can count on (its estimate there is deliberately conservative).
+
 ## Routing several nets at once
 
 When the search runs on the GPU, the router hands it **batches**: several nets whose areas don't

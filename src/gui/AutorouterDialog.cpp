@@ -54,6 +54,10 @@ AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNam
     m_netClassesCheck = new wxCheckBox(sizesPanel, wxID_ANY, "Nets in the board's other net classes use those classes' rules");
     m_netClassesCheck->SetValue(defaults.use_net_classes);
     sizesSizer->Add(m_netClassesCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
+    m_poursCheck = new wxCheckBox(sizesPanel, wxID_ANY,
+                                  "Use copper pours: they connect their net's pads and are refilled around new tracks");
+    m_poursCheck->SetValue(defaults.use_copper_pours);
+    sizesSizer->Add(m_poursCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
     sizesPanel->SetSizer(sizesSizer);
     m_notebook->AddPage(sizesPanel, "Sizes & Clearances");
 
@@ -160,6 +164,7 @@ RoutingSettings AutorouterDialog::GetSettings() const
     s.via_cost = m_viaCostCtrl->GetValue();
     s.bend_cost = m_bendCostCtrl->GetValue();
     s.use_net_classes = m_netClassesCheck->GetValue();
+    s.use_copper_pours = m_poursCheck->GetValue();
     s.preferred_directions = m_directionsCheck->GetValue();
     s.search_backend = m_gpuCheck->GetValue() ? SearchBackend::Cuda : SearchBackend::Cpu;
 

@@ -43,9 +43,10 @@ vary slightly from one run to the next ([why](docs/3-gpu-acceleration.md#results
 
 On the large boards the GPU is **4-6x faster** than the CPU, at the same completion level. Every
 result has zero clearance violations and every net reported as routed is fully connected.
-Where a board doesn't reach 100%, some of the missing nets are ones the original designers joined
-through copper pours (planes), which the router doesn't use yet. Others sit in very dense areas, such
-as the A64's processor. See [Status and roadmap](docs/8-status-and-roadmap.md).
+Where a board doesn't reach 100%, the missing nets sit in very dense areas, such as the memory and
+processor of the A64. The router can also use the boards' **copper pours** (planes) to connect
+their nets (`--pours`), which saves 10-35% of the copper; it is opt-in because it completes a few
+nets fewer on the dense boards. See [Status and roadmap](docs/8-status-and-roadmap.md).
 
 ---
 

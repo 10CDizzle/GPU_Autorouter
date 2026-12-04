@@ -28,6 +28,10 @@ constexpr size_t kHemmedInCells = 200;
 constexpr double kStrictWindowMarginMm = 5.0;
 // How far beyond the pad edge an escape stub may reach (mm).
 constexpr double kEscapeMaxLength = 2.0;
+// Spacing of the cells by which routes may join a pour island (plus its edge cells), mm.
+constexpr double kPourTerminalSpacingMm = 0.5;
+// Final strict rerouting rounds for pour nets split in the last passes (stops early when no better).
+constexpr int kPourRepairRounds = 3;
 // Nets routed in the same batch of a negotiated pass keep at least this far apart (mm).
 constexpr double kBatchSeparationMm = 1.0;
 // How many pending nets a batch may look past to find non-overlapping ones (x batch size).
@@ -133,6 +137,24 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     m_stats.grid_ms = MsSince(phase);
     phase = Clock::now();
     PrepareJobs(netCodes);
+    // Experiment: make crossing a pour cost extra, so routes keep planes whole.
+    if (m_settings.use_copper_pours) {
+        static const float pourCost = [] {
+            const char* env = std::getenv("AUTOROUTER_POUR_COST");
+            return env ? static_cast<float>(std::atof(env)) : 0.0f;
+        }();
+        if (pourCost > 0.0f) {
+            for (const PcbZone& zone : m_board.GetZones()) {
+                if (zone.isKeepout || zone.netCode == kNoNet) continue;
+                for (const ZoneFill& fill : zone.fills) {
+                    if (fill.layer < 0 || fill.layer >= m_grid.Layers()) continue;
+                    m_grid.ForCellsInPolygon(fill.polygon, fill.box, [&](int x, int y) {
+                        m_history[m_grid.Index(x, y, fill.layer)] += pourCost;
+                    });
+                }
+            }
+        }
+    }
     m_stats.prepare_ms = MsSince(phase);
     phase = Clock::now();
 
@@ -148,9 +170,12 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
         std::vector<NetJob*> pending = toRoute;
         while (!pending.empty() && !Cancelled()) {
             const std::vector<NetJob*> batch = TakeBatch(pending, /*strict=*/false);
-            for (NetJob* job : batch) RipUp(*job);
+            for (NetJob* job : batch) {
+                RipUp(*job);
+                RegroupByLivePours(*job); // pour nets: by the islands other nets have left
+            }
             RouteNets(batch, /*strict=*/false);
-            for (NetJob* job : batch) ClaimHalo(*job);
+            for (NetJob* job : batch) Settle(*job);
             const size_t before = done;
             done += batch.size();
             if (done / 50 != before / 50) {
@@ -161,15 +186,24 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
         if (Cancelled()) break;
 
         toRoute.clear();
+        size_t splitPours = 0;
         for (auto& job : m_jobs) {
             const auto conflicts = ConflictCells(job);
-            if (conflicts.empty()) continue;
+            if (conflicts.empty()) {
+                // Pour nets also need another go when other nets cut their pour.
+                if (m_settings.use_copper_pours && PourNetSplit(job)) {
+                    toRoute.push_back(&job);
+                    ++splitPours;
+                }
+                continue;
+            }
             toRoute.push_back(&job);
             for (uint32_t cell : conflicts) m_history[cell] += kHistoryIncrement;
         }
         m_search->HistoryChanged();
-        Report("Pass " + std::to_string(pass + 1) + ": " + std::to_string(toRoute.size()) +
-               " nets in conflict");
+        Report("Pass " + std::to_string(pass + 1) + ": " + std::to_string(toRoute.size() - splitPours) +
+               " nets in conflict" +
+               (splitPours ? ", " + std::to_string(splitPours) + " pour nets split" : std::string()));
         m_presentFactor *= kPresentGrowth;
     }
 
@@ -183,14 +217,19 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     }
     if (!conflicted.empty() && !Cancelled()) {
         Report("Final pass: rerouting " + std::to_string(conflicted.size()) + " conflicting nets strictly");
-        for (NetJob* job : conflicted) RipUp(*job);
+        for (NetJob* job : conflicted) {
+            RipUp(*job);
+            RegroupByLivePours(*job);
+        }
         std::vector<NetJob*> pending = conflicted;
         while (!pending.empty()) {
             const std::vector<NetJob*> batch = TakeBatch(pending, /*strict=*/true);
             RouteNets(batch, /*strict=*/true);
-            for (NetJob* job : batch) ClaimHalo(*job);
+            for (NetJob* job : batch) Settle(*job);
         }
     }
+
+    if (m_settings.use_copper_pours && !Cancelled()) RepairPours();
 
     m_stats.strict_ms = MsSince(phase);
     phase = Clock::now();
@@ -225,7 +264,7 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
     }
 
     std::unique_ptr<CopperIndex> copper; // built on first need
-    size_t escaped = 0;
+    size_t escaped = 0, pours = 0;
 
     m_jobs.clear();
     for (int code : netCodes) {
@@ -238,7 +277,9 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
         job.halo.resize(m_grid.RuleSetCount());
         job.viaHalo.resize(m_grid.RuleSetCount());
         BBox box;
-        for (const PcbPad* pad : padsByNet[code]) {
+        std::vector<std::vector<uint32_t>> padTerminals;
+        const auto& pads = padsByNet[code];
+        for (const PcbPad* pad : pads) {
             std::vector<uint32_t> terminals = m_grid.TerminalCells(*pad);
             // A pad smaller than a cell connects through the nearest cell, whose
             // centre may lie just outside the pad: bridge it with a short stub.
@@ -258,20 +299,405 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
                 AddEscapes(*pad, *copper, job, terminals);
                 if (job.escapes.size() > before) ++escaped;
             }
-            for (uint32_t cell : terminals) job.terminalBox.Expand(m_grid.CellCenter(m_grid.XOf(cell), m_grid.YOf(cell)));
-            job.terminals.push_back(std::move(terminals));
-            job.padCenters.push_back(pad->pos);
-            job.unreachable.push_back(0);
+            padTerminals.push_back(std::move(terminals));
             box.Expand(pad->pos);
         }
         job.span = box.Width() + box.Height();
+        BuildTerminalGroups(job, pads, padTerminals);
+        for (const auto& group : job.terminals) {
+            for (uint32_t cell : group) job.terminalBox.Expand(m_grid.CellCenter(m_grid.XOf(cell), m_grid.YOf(cell)));
+        }
+        pours += job.hasPours ? 1 : 0;
         m_jobs.push_back(std::move(job));
     }
     if (escaped > 0) Report("Added off-grid escapes for " + std::to_string(escaped) + " hemmed-in pads.");
+    if (pours > 0) Report(std::to_string(pours) + " nets connect partly through copper pours.");
 
     // Short nets first: they have the fewest alternatives.
     std::stable_sort(m_jobs.begin(), m_jobs.end(),
                      [](const NetJob& a, const NetJob& b) { return a.span < b.span; });
+}
+
+void GridRouter::BuildTerminalGroups(NetJob& job, const std::vector<const PcbPad*>& pads,
+                                     std::vector<std::vector<uint32_t>>& padTerminals)
+{
+    // Pour islands of this net, and which pads touch them.
+    std::vector<const ZoneFill*> islands;
+    if (m_settings.use_copper_pours) {
+        for (const PcbZone& zone : m_board.GetZones()) {
+            if (zone.isKeepout || zone.netCode != job.code) continue;
+            for (const ZoneFill& fill : zone.fills) islands.push_back(&fill);
+        }
+    }
+    job.pourFills = islands;
+    job.padTerminals = padTerminals;
+    job.padPositions.clear();
+    for (const PcbPad* pad : pads) job.padPositions.push_back(pad->pos);
+    const size_t n = pads.size();
+    std::vector<size_t> parent(n + islands.size());
+    for (size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+    auto find = [&](size_t i) {
+        while (parent[i] != i) i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    std::vector<char> islandUsed(islands.size(), 0);
+    for (size_t k = 0; k < islands.size(); ++k) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!PadTouchesFill(*pads[i], *islands[k])) continue;
+            parent[find(n + k)] = find(i);
+            islandUsed[k] = 1;
+        }
+    }
+
+    // One group per component that holds a pad, in pad order.
+    std::map<size_t, size_t> groupOf; // component root -> group
+    std::vector<size_t> padGroup(n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t root = find(i);
+        auto it = groupOf.find(root);
+        if (it == groupOf.end()) {
+            it = groupOf.emplace(root, job.terminals.size()).first;
+            job.terminals.emplace_back();
+            job.padCenters.push_back(pads[i]->pos);
+            job.groupPads.emplace_back();
+            job.sourceCells.emplace_back();
+            job.unreachable.push_back(0);
+        }
+        padGroup[i] = it->second;
+        job.groupPads[it->second].push_back(pads[i]->pos);
+        auto& cells = padTerminals[i];
+        job.terminals[it->second].insert(job.terminals[it->second].end(), cells.begin(), cells.end());
+        job.sourceCells[it->second].insert(job.sourceCells[it->second].end(), cells.begin(), cells.end());
+    }
+    // Island cells: a route may end anywhere on the pour (a sparse lattice
+    // plus the island's edge is enough, and keeps the sets small).
+    const int stride = std::max(1, static_cast<int>(std::lround(kPourTerminalSpacingMm / m_grid.Pitch())));
+    for (size_t k = 0; k < islands.size(); ++k) {
+        if (!islandUsed[k]) continue;
+        const size_t g = groupOf.at(find(n + k));
+        const auto cells = m_grid.FillCells(*islands[k], job.ruleSet, job.code, stride);
+        job.terminals[g].insert(job.terminals[g].end(), cells.begin(), cells.end());
+        job.hasPours = true;
+    }
+    for (auto& cells : job.terminals) {
+        std::sort(cells.begin(), cells.end());
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+    }
+    if (!job.hasPours) job.sourceCells.clear(); // plain nets search from the tree, as always
+}
+
+std::vector<uint8_t> GridRouter::LivePourCells(const NetJob& job) const
+{
+    const size_t cells = m_grid.CellCount();
+    std::vector<uint8_t> live(cells, 0);
+    if (job.pourFills.empty()) return live;
+    const int k = job.ruleSet;
+    const std::vector<uint16_t>& usage = m_usage[k];
+    // The net's own keep-outs count in its usage map too: discount them.
+    std::vector<uint8_t> own(cells, 0);
+    for (uint32_t c : job.halo[k]) own[c] = 1;
+
+    // Our halos keep track centrelines of this net's width clear of other
+    // copper; a refill keeps the zone's clearance and at least its minimum
+    // copper width. Where the zone asks for more, shrink the islands further.
+    double extra = 0.0;
+    for (const PcbZone& zone : m_board.GetZones()) {
+        if (zone.isKeepout || zone.netCode != job.code) continue;
+        extra = std::max(extra, (zone.clearance - job.rules.clearance) +
+                                    std::max(0.0, zone.minThickness - job.rules.track_width) * 0.5);
+    }
+    const int erode = extra > 0 ? static_cast<int>(std::ceil(extra / m_grid.Pitch())) : 0;
+
+    std::vector<uint32_t> dead;
+    for (const ZoneFill* fill : job.pourFills) {
+        const int layer = fill->layer;
+        if (layer < 0 || layer >= m_grid.Layers()) continue;
+        m_grid.ForCellsInPolygon(fill->polygon, fill->box, [&](int x, int y) {
+            const uint32_t c = m_grid.Index(x, y, layer);
+            if (usage[c] > own[c] || !m_grid.TrackPassable(k, job.code, c)) {
+                dead.push_back(c);
+            } else {
+                live[c] = 1;
+            }
+        });
+    }
+    for (uint32_t c : dead) {
+        const int x = m_grid.XOf(c), y = m_grid.YOf(c), l = m_grid.LayerOf(c);
+        for (int dy = -erode; dy <= erode; ++dy) {
+            for (int dx = -erode; dx <= erode; ++dx) {
+                const int x2 = x + dx, y2 = y + dy;
+                if (x2 >= 0 && y2 >= 0 && x2 < m_grid.Width() && y2 < m_grid.Height()) live[m_grid.Index(x2, y2, l)] = 0;
+            }
+        }
+    }
+    return live;
+}
+
+std::vector<size_t> GridRouter::ConnectedPadGroups(const NetJob& job, const std::vector<uint8_t>& live,
+                                                   bool withPaths, std::vector<int32_t>* cellGroup) const
+{
+    // Union-find over the net's copper cells: live pour cells, pad cells,
+    // and optionally its paths and stubs. Tracks and pads are wider than a
+    // cell, so they join copper in any of the 8 neighbouring cells; two pour
+    // cells join only side by side (a diagonal pinch is not copper a refill keeps).
+    const size_t cells = m_grid.CellCount();
+    std::vector<int32_t> parent(cells, -1); // -1: not copper of this net
+    std::vector<uint8_t> pourOnly(cells, 0);
+    auto find = [&](int32_t i) {
+        while (parent[i] != i) i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    auto add = [&](uint32_t c) {
+        if (parent[c] < 0) parent[c] = static_cast<int32_t>(c);
+    };
+    auto unite = [&](uint32_t a, uint32_t b) { parent[find(static_cast<int32_t>(a))] = find(static_cast<int32_t>(b)); };
+
+    std::vector<uint32_t> members;
+    for (const ZoneFill* fill : job.pourFills) {
+        const int layer = fill->layer;
+        if (layer < 0 || layer >= m_grid.Layers()) continue;
+        m_grid.ForCellsInPolygon(fill->polygon, fill->box, [&](int x, int y) {
+            const uint32_t c = m_grid.Index(x, y, layer);
+            if (live[c] && parent[c] < 0) {
+                add(c);
+                pourOnly[c] = 1;
+                members.push_back(c);
+            }
+        });
+    }
+    for (size_t p = 0; p < job.padTerminals.size(); ++p) {
+        const auto& t = job.padTerminals[p];
+        for (uint32_t c : t) {
+            add(c);
+            pourOnly[c] = 0;
+            members.push_back(c);
+            unite(c, t.front()); // a pad is one piece of copper on all its layers
+        }
+    }
+    if (withPaths) {
+        for (const auto& path : job.paths) {
+            for (size_t i = 0; i < path.size(); ++i) {
+                add(path[i]);
+                pourOnly[path[i]] = 0;
+                members.push_back(path[i]);
+                if (i > 0) unite(path[i], path[i - 1]);
+            }
+        }
+        for (const auto& stub : job.usedStubs) {
+            for (uint32_t c : stub.cells) {
+                add(c);
+                pourOnly[c] = 0;
+                members.push_back(c);
+                unite(c, stub.terminal);
+            }
+        }
+    }
+    for (uint32_t c : members) {
+        const int x = m_grid.XOf(c), y = m_grid.YOf(c), l = m_grid.LayerOf(c);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int x2 = x + dx, y2 = y + dy;
+                if ((dx == 0 && dy == 0) || x2 < 0 || y2 < 0 || x2 >= m_grid.Width() || y2 >= m_grid.Height()) continue;
+                const uint32_t n = m_grid.Index(x2, y2, l);
+                if (parent[n] < 0) continue;
+                if (pourOnly[c] && pourOnly[n] && dx != 0 && dy != 0) continue; // diagonal pour pinch
+                unite(c, n);
+            }
+        }
+    }
+
+    std::vector<size_t> group(job.padTerminals.size());
+    std::map<int32_t, size_t> ids;
+    for (size_t p = 0; p < group.size(); ++p) {
+        if (job.padTerminals[p].empty()) {
+            group[p] = ids.size() + 1000000 + p; // unconnectable: a group of its own
+            continue;
+        }
+        const int32_t root = find(static_cast<int32_t>(job.padTerminals[p].front()));
+        group[p] = ids.emplace(root, ids.size()).first->second;
+    }
+    if (cellGroup) { // the pad group each member cell is connected to, or -1
+        cellGroup->assign(cells, -1);
+        for (uint32_t c : members) {
+            auto it = ids.find(find(static_cast<int32_t>(c)));
+            if (it != ids.end()) (*cellGroup)[c] = static_cast<int32_t>(it->second);
+        }
+    }
+    return group;
+}
+
+void GridRouter::RegroupByLivePours(NetJob& job)
+{
+    if (job.pourFills.empty()) return;
+    const int stride = std::max(1, static_cast<int>(std::lround(kPourTerminalSpacingMm / m_grid.Pitch())));
+    // Regroup the pads by the islands that survive the other nets' routing.
+    const std::vector<uint8_t> live = LivePourCells(job);
+    std::vector<int32_t> cellGroup;
+    const std::vector<size_t> padGroup = ConnectedPadGroups(job, live, /*withPaths=*/false, &cellGroup);
+    job.terminals.clear();
+    job.padCenters.clear();
+    job.groupPads.clear();
+    job.sourceCells.clear();
+    job.unreachable.clear();
+    std::map<size_t, size_t> index; // pad group -> terminal group
+    for (size_t p = 0; p < padGroup.size(); ++p) {
+        auto it = index.find(padGroup[p]);
+        if (it == index.end()) {
+            it = index.emplace(padGroup[p], job.terminals.size()).first;
+            job.terminals.emplace_back();
+            job.padCenters.push_back(job.padPositions[p]);
+            job.groupPads.emplace_back();
+            job.sourceCells.emplace_back();
+            job.unreachable.push_back(0);
+        }
+        const size_t g = it->second;
+        job.groupPads[g].push_back(job.padPositions[p]);
+        const auto& cells = job.padTerminals[p];
+        job.terminals[g].insert(job.terminals[g].end(), cells.begin(), cells.end());
+        job.sourceCells[g].insert(job.sourceCells[g].end(), cells.begin(), cells.end());
+    }
+    // Live island cells join the group of the pads they reach.
+    for (const ZoneFill* fill : job.pourFills) {
+        for (uint32_t c : m_grid.FillCells(*fill, job.ruleSet, job.code, stride)) {
+            if (!live[c] || cellGroup[c] < 0) continue;
+            auto it = index.find(static_cast<size_t>(cellGroup[c]));
+            if (it != index.end()) job.terminals[it->second].push_back(c);
+        }
+    }
+    for (auto& cells : job.terminals) {
+        std::sort(cells.begin(), cells.end());
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+    }
+    job.hasPours = true;
+}
+
+bool GridRouter::PourNetSplit(const NetJob& job) const
+{
+    if (job.pourFills.empty()) return false;
+    const auto groups = ConnectedPadGroups(job, LivePourCells(job), /*withPaths=*/true);
+    return !std::all_of(groups.begin(), groups.end(), [&](size_t g) { return g == groups.front(); });
+}
+
+void GridRouter::BuildPourCorridors(NetJob& job)
+{
+    job.corridors.clear();
+    if (job.pourFills.empty()) return;
+    const std::vector<uint8_t> live = LivePourCells(job);
+    const size_t cells = m_grid.CellCount();
+    constexpr uint32_t kUnseen = std::numeric_limits<uint32_t>::max() - 1, kSource = kUnseen + 1;
+    std::vector<uint32_t> parent(cells, kUnseen);
+
+    // Pads as pieces of copper: every cell of a pad joins all of its cells.
+    std::vector<int32_t> padOf(cells, -1);
+    for (size_t p = 0; p < job.padTerminals.size(); ++p) {
+        for (uint32_t c : job.padTerminals[p]) padOf[c] = static_cast<int32_t>(p);
+    }
+
+    // Breadth-first search through the live pour from the net's real copper
+    // (its paths and stubs; the first pad if it has none).
+    std::vector<uint32_t> queue;
+    auto seed = [&](uint32_t c) {
+        if (parent[c] != kUnseen) return;
+        parent[c] = kSource;
+        queue.push_back(c);
+    };
+    for (const auto& path : job.paths) for (uint32_t c : path) seed(c);
+    for (const auto& stub : job.usedStubs) for (uint32_t c : stub.cells) seed(c);
+    if (queue.empty()) {
+        for (size_t p = 0; p < job.padTerminals.size() && queue.empty(); ++p) {
+            for (uint32_t c : job.padTerminals[p]) seed(c);
+        }
+    }
+    std::vector<char> padSeen(job.padTerminals.size(), 0);
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const uint32_t c = queue[head];
+        if (padOf[c] >= 0 && !padSeen[padOf[c]]) { // reaching a pad reaches all of it
+            padSeen[padOf[c]] = 1;
+            for (uint32_t d : job.padTerminals[padOf[c]]) {
+                if (parent[d] == kUnseen) {
+                    parent[d] = c;
+                    queue.push_back(d);
+                }
+            }
+        }
+        const int x = m_grid.XOf(c), y = m_grid.YOf(c), l = m_grid.LayerOf(c);
+        const bool fromPad = padOf[c] >= 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                const bool diagonal = dx != 0 && dy != 0;
+                const int x2 = x + dx, y2 = y + dy;
+                if (x2 < 0 || y2 < 0 || x2 >= m_grid.Width() || y2 >= m_grid.Height()) continue;
+                const uint32_t n = m_grid.Index(x2, y2, l);
+                if (parent[n] != kUnseen) continue;
+                // Pour cells join side by side; pads touch the pour (spokes) from any side.
+                const bool ok = (live[n] && (!diagonal || fromPad || padOf[n] >= 0)) || (padOf[n] >= 0 && live[c]);
+                if (!ok) continue;
+                parent[n] = c;
+                queue.push_back(n);
+            }
+        }
+    }
+
+    // A corridor from each pad that the pour reaches back to the real copper
+    // (or to a corridor already traced). Split where it changes layer.
+    std::vector<uint8_t> onCorridor(cells, 0);
+    for (size_t p = 0; p < job.padTerminals.size(); ++p) {
+        if (job.padTerminals[p].empty()) continue;
+        uint32_t c = job.padTerminals[p].front();
+        if (parent[c] == kUnseen || parent[c] == kSource) continue;
+        std::vector<uint32_t> corridor;
+        while (c != kSource && !onCorridor[c]) {
+            const uint32_t up = parent[c];
+            if (live[c] && padOf[c] < 0) {
+                onCorridor[c] = 1;
+                if (!corridor.empty() && m_grid.LayerOf(corridor.back()) != m_grid.LayerOf(c)) {
+                    job.corridors.push_back(std::move(corridor));
+                    corridor.clear();
+                }
+                corridor.push_back(c);
+            }
+            if (up == kSource) break;
+            c = up;
+        }
+        if (!corridor.empty()) job.corridors.push_back(std::move(corridor));
+    }
+}
+
+void GridRouter::RepairPours()
+{
+    // Pour nets were regrouped and rerouted during negotiation; the last
+    // passes may still have cut a pour. Reroute split pour nets strictly
+    // while that keeps reducing the number of split nets.
+    size_t lastBroken = std::numeric_limits<size_t>::max();
+    for (int round = 0; round < kPourRepairRounds && !Cancelled(); ++round) {
+        std::vector<NetJob*> broken;
+        for (auto& job : m_jobs) {
+            if (job.pourFills.empty()) continue;
+            if (PourNetSplit(job)) broken.push_back(&job);
+        }
+        if (broken.empty() || broken.size() >= lastBroken) break;
+        lastBroken = broken.size();
+        Report("Pours: " + std::to_string(broken.size()) + " nets split by new copper; rerouting them strictly");
+        for (NetJob* job : broken) {
+            RipUp(*job);
+            RegroupByLivePours(*job);
+            RouteNets({job}, /*strict=*/true);
+            Settle(*job);
+        }
+    }
+    // A pour net is complete when its pads are connected through what survives.
+    for (auto& job : m_jobs) {
+        if (!job.pourFills.empty()) job.complete = !PourNetSplit(job);
+    }
+}
+
+double GridRouter::GroupDistance(const NetJob& job, size_t a, size_t b)
+{
+    double best = std::numeric_limits<double>::infinity();
+    for (const Vec2& p : job.groupPads[a])
+        for (const Vec2& q : job.groupPads[b]) best = std::min(best, Distance(p, q));
+    return best;
 }
 
 bool GridRouter::IsHemmedIn(int rs, int net, const std::vector<uint32_t>& cells) const
@@ -383,6 +809,11 @@ bool GridRouter::BeginNet(NetSearch& state, NetJob& job, bool strict)
     state.failed.assign(n, 0);
     for (size_t i = 0; i < n; ++i) state.failed[i] = job.terminals[i].empty() ? 1 : 0;
     state.root = std::find(state.failed.begin(), state.failed.end(), 0) - state.failed.begin();
+    if (job.hasPours) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!state.failed[i] && job.terminals[i].size() > job.terminals[state.root].size()) state.root = i;
+        }
+    }
     if (state.root == n) {
         job.complete = false;
         return false;
@@ -405,7 +836,7 @@ bool GridRouter::NextTargets(NetSearch& state, size_t width)
         if (state.connected[j] || state.failed[j]) continue;
         double best = std::numeric_limits<double>::infinity();
         for (size_t i = 0; i < n; ++i) {
-            if (state.connected[i]) best = std::min(best, Distance(job.padCenters[i], job.padCenters[j]));
+            if (state.connected[i]) best = std::min(best, GroupDistance(job, i, j));
         }
         candidates.emplace_back(best, j);
     }
@@ -435,7 +866,7 @@ bool GridRouter::NextTargets(NetSearch& state, size_t width)
             size_t nearest = state.root;
             double nearestDist = std::numeric_limits<double>::infinity();
             for (size_t i = 0; i < n; ++i) {
-                const double d = Distance(job.padCenters[i], job.padCenters[next]);
+                const double d = GroupDistance(job, i, next);
                 if (state.connected[i] && d < nearestDist) { nearestDist = d; nearest = i; }
             }
             BBox window;
@@ -552,8 +983,16 @@ void GridRouter::RouteNets(const std::vector<NetJob*>& jobs, bool strict)
             for (size_t t = 0; t < state.targets.size(); ++t) {
                 SearchRequest r;
                 r.net = state.job->code;
-                r.sources = &state.tree;
-                r.targets = &state.job->terminals[state.targets[t]];
+                if (state.job->hasPours) {
+                    // The tree may hold whole pour islands: search from the
+                    // group's pads to it (a large target set is cheap, a large
+                    // source set is not).
+                    r.sources = &state.job->sourceCells[state.targets[t]];
+                    r.targets = &state.tree;
+                } else {
+                    r.sources = &state.tree;
+                    r.targets = &state.job->terminals[state.targets[t]];
+                }
                 r.costs = state.targetCosts[t];
                 requests.push_back(std::move(r));
             }
@@ -704,6 +1143,13 @@ void GridRouter::ClaimHalo(NetJob& job)
                 claimViaDisk(x, y, m_trackViaBlock[a][k]);
             }
         }
+        for (const auto& corridor : job.corridors) {
+            for (uint32_t cell : corridor) {
+                const int x = m_grid.XOf(cell), y = m_grid.YOf(cell);
+                claimDisk(x, y, m_grid.LayerOf(cell), m_trackHalo[a][k]);
+                claimViaDisk(x, y, m_trackViaBlock[a][k]);
+            }
+        }
         m_search->CongestionChanged(k, job.halo[k], job.viaHalo[k]);
     }
 }
@@ -728,6 +1174,7 @@ void GridRouter::RipUp(NetJob& job)
     }
     job.usedStubs.clear();
     job.paths.clear();
+    job.corridors.clear();
     job.complete = false;
 }
 
@@ -748,6 +1195,11 @@ std::vector<uint32_t> GridRouter::ConflictCells(const NetJob& job) const
     }
     for (const auto& stub : job.usedStubs) {
         for (uint32_t cell : stub.cells) {
+            if (usage[cell] >= 2) cells.push_back(cell);
+        }
+    }
+    for (const auto& corridor : job.corridors) {
+        for (uint32_t cell : corridor) {
             if (usage[cell] >= 2) cells.push_back(cell);
         }
     }
