@@ -116,7 +116,7 @@ bool AStarSearch::RegionEnclosed(int net, const std::vector<uint32_t>& start, co
     const int nx = m_grid.Width(), ny = m_grid.Height(), nl = m_grid.Layers();
     const int rs = costs.ruleSet;
     const int32_t* owner = m_grid.TrackOwner(rs).data();
-    const int32_t* padNet = m_grid.PadNet().data();
+    const int32_t* padNet = m_grid.PadNet(rs).data();
     auto passable = [&](uint32_t n) { return owner[n] == 0 || owner[n] == net || padNet[n] == net; };
     for (size_t head = 0; head < m_probeQueue.size(); ++head) {
         if (m_probeQueue.size() > kProbeCells) return false;
@@ -205,7 +205,7 @@ bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const 
     // Raw views of the arrays touched per neighbour.
     const int rs = costs.ruleSet;
     const int32_t* owner = m_grid.TrackOwner(rs).data();
-    const int32_t* padNet = m_grid.PadNet().data();
+    const int32_t* padNet = m_grid.PadNet(rs).data();
     const uint16_t* usage = costs.usage;
     const float* history = costs.history;
     uint32_t* state = m_state.data();
@@ -329,7 +329,7 @@ void TargetBound(const RoutingGrid& grid, int net, const std::vector<uint32_t>& 
 
     const int rs = costs.ruleSet;
     const int32_t* owner = grid.TrackOwner(rs).data();
-    const int32_t* padNet = grid.PadNet().data();
+    const int32_t* padNet = grid.PadNet(rs).data();
     const float pitch = static_cast<float>(grid.Pitch());
     auto passable = [&](uint32_t c) { return owner[c] == 0 || owner[c] == net || padNet[c] == net; };
     auto local = [&](int x, int y, int l) { return (static_cast<size_t>(l) * h + (y - y0)) * w + (x - x0); };

@@ -48,15 +48,18 @@ private:
         int code = 0;
         std::unordered_map<uint32_t, EscapeStub> escapes; // terminal cell -> stub
         std::vector<EscapeStub> usedStubs;
-        // Terminal groups: a pad, or (with copper pours) pads joined by pour
-        // islands of the net. Connecting the groups connects the net.
-        std::vector<std::vector<uint32_t>> terminals; // per group: cells to connect to (pads, islands)
+        // Terminal groups: a pad, or pads already joined by the net's kept
+        // tracks and vias (RoutingSettings::remove_existing_routing off) or by
+        // its pour islands (copper pours on). Connecting the groups connects the net.
+        std::vector<std::vector<uint32_t>> terminals; // per group: cells to connect to (pads, kept copper, islands)
         std::vector<Vec2> padCenters;                 // per group: its first pad
         std::vector<std::vector<Vec2>> groupPads;     // per group: all its pads' centres
         std::vector<std::vector<uint32_t>> sourceCells; // pour nets, per group: its pads' cells (searches start there)
         bool hasPours = false;                        // some group includes pour islands
         std::vector<const ZoneFill*> pourFills;       // this net's pour islands as filled in the file
         std::vector<std::vector<uint32_t>> padTerminals; // per pad: its cells (incl. escape cells)
+        std::vector<std::vector<uint32_t>> keptCopper; // per piece of kept tracks / vias that joins pads: its cells
+        std::vector<std::vector<size_t>> keptPads;     // ... and its pads (indices into padTerminals)
         std::vector<Vec2> padPositions;               // per pad
         std::vector<char> unreachable;                // per group: proven unreachable from the root (fixed obstacles)
         std::vector<uint32_t> lastExpansions;         // per group: expansions of its last search (target bounds)
@@ -85,7 +88,7 @@ private:
     };
 
     void PrepareJobs(const std::vector<int>& netCodes);
-    /** Fills job.terminals etc.: one group per pad, merged where pads share a pour island. */
+    /** Fills job.terminals etc.: one group per pad, merged where pads share kept copper or a pour island. */
     void BuildTerminalGroups(NetJob& job, const std::vector<const PcbPad*>& pads,
                              std::vector<std::vector<uint32_t>>& padTerminals);
     /** True if the pad's own cells cannot reach open space (fixed obstacles only). */

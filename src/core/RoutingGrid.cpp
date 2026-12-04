@@ -40,6 +40,12 @@ void RoutingGrid::MarkTrack(int rs, int layer, int x, int y, int net)
     cell = (net == kBlocked || (cell != kFree && cell != net)) ? kBlocked : net;
 }
 
+void RoutingGrid::ClosePadCell(int rs, uint32_t idx, int net)
+{
+    int32_t& pad = m_padNet[rs][idx];
+    if (pad != net) pad = kFree;
+}
+
 void RoutingGrid::MarkVia(int rs, int x, int y, int net)
 {
     int32_t& cell = m_viaOwner[rs][PlanarIndex(x, y)];
@@ -96,9 +102,9 @@ bool RoutingGrid::Build(const PcbData& board, const RoutingSettings& settings, c
 
     m_trackOwner.assign(ruleSets.size(), std::vector<int32_t>(CellCount(), kFree));
     m_viaOwner.assign(ruleSets.size(), std::vector<int32_t>(PlanarCount(), kFree));
-    m_padNet.assign(CellCount(), kFree);
-
+    m_padNet.assign(1, std::vector<int32_t>(CellCount(), kFree));
     RasterizePadInteriors(board);
+    m_padNet.resize(ruleSets.size(), m_padNet.front());
     for (int rs = 0; rs < RuleSetCount(); ++rs) RasterizeRuleSet(board, settings, rs);
     return true;
 }
@@ -112,7 +118,7 @@ void RoutingGrid::RasterizePadInteriors(const PcbData& board)
             if (!pad.Contains(c, 0.0)) return;
             for (int l = 0; l < m_nl; ++l) {
                 if (!IsOnLayer(pad.layers, l)) continue;
-                m_padNet[Index(x, y, l)] = pad.netCode;
+                m_padNet[0][Index(x, y, l)] = pad.netCode;
                 found[l] = true;
             }
         });
@@ -120,7 +126,7 @@ void RoutingGrid::RasterizePadInteriors(const PcbData& board)
         int x = 0, y = 0;
         NearestCell(pad.pos, x, y);
         for (int l = 0; l < m_nl; ++l) {
-            if (IsOnLayer(pad.layers, l) && !found[l]) m_padNet[Index(x, y, l)] = pad.netCode;
+            if (IsOnLayer(pad.layers, l) && !found[l]) m_padNet[0][Index(x, y, l)] = pad.netCode;
         }
     }
 }
@@ -162,7 +168,10 @@ void RoutingGrid::RasterizeRuleSet(const PcbData& board, const RoutingSettings& 
         box.Inflate(half + std::max(tGrow, vGrow));
         ForCellsIn(box, [&](int x, int y, Vec2 c) {
             const double d = DistancePointToSegment(c, t.start, t.end);
-            if (d <= half + tGrow) MarkTrack(rs, t.layer, x, y, owner);
+            if (d <= half + tGrow) {
+                MarkTrack(rs, t.layer, x, y, owner);
+                ClosePadCell(rs, Index(x, y, t.layer), owner);
+            }
             if (d <= half + vGrow) MarkVia(rs, x, y, owner);
         });
     }
@@ -179,7 +188,9 @@ void RoutingGrid::RasterizeRuleSet(const PcbData& board, const RoutingSettings& 
             if (d <= r + vGrow) MarkVia(rs, x, y, owner);
             if (d > r + tGrow) return;
             for (int l = 0; l < m_nl; ++l) {
-                if (IsOnLayer(layers, l)) MarkTrack(rs, l, x, y, owner);
+                if (!IsOnLayer(layers, l)) continue;
+                MarkTrack(rs, l, x, y, owner);
+                ClosePadCell(rs, Index(x, y, l), owner);
             }
         });
     }

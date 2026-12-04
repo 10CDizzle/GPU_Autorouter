@@ -63,7 +63,7 @@ public:
     bool TrackPassable(int rs, int net, uint32_t idx) const
     {
         const int32_t owner = m_trackOwner[rs][idx];
-        return owner == kFree || owner == net || m_padNet[idx] == net;
+        return owner == kFree || owner == net || m_padNet[rs][idx] == net;
     }
 
     /** May a through via of `net` (rule set `rs`) be centred at (x, y)? (fixed obstacles only) */
@@ -94,13 +94,15 @@ public:
     // Raw arrays, for search back ends (CPU now, GPU later).
     const std::vector<int32_t>& TrackOwner(int rs) const { return m_trackOwner[rs]; }
     const std::vector<int32_t>& ViaOwner(int rs) const { return m_viaOwner[rs]; }
-    const std::vector<int32_t>& PadNet() const { return m_padNet; }
+    const std::vector<int32_t>& PadNet(int rs) const { return m_padNet[rs]; }
 
 private:
     template <typename Fn>
     void ForCellsIn(const BBox& box, Fn&& fn) const;
     void MarkTrack(int rs, int layer, int x, int y, int net);
     void MarkVia(int rs, int x, int y, int net);
+    /** A fixed track or via of `net` keeps other nets' tracks out of this cell, even inside their pads. */
+    void ClosePadCell(int rs, uint32_t idx, int net);
     void RasterizeRuleSet(const PcbData& board, const RoutingSettings& settings, int rs);
     void RasterizePadInteriors(const PcbData& board);
     void RasterizeOutline(const PcbData& board, int rs);
@@ -114,7 +116,11 @@ private:
 
     std::vector<std::vector<int32_t>> m_trackOwner; // per rule set: nx*ny*nl
     std::vector<std::vector<int32_t>> m_viaOwner;   // per rule set: nx*ny
-    std::vector<int32_t> m_padNet;                  // nx*ny*nl: net of the pad whose copper contains the cell
+    // Per rule set, nx*ny*nl: net of the pad whose copper contains the cell,
+    // which that net may then use even inside other pads' keep-outs (fine
+    // pitch); not where fixed tracks or vias of other nets keep it out, since
+    // a track there would reach past the pad's edge towards them.
+    std::vector<std::vector<int32_t>> m_padNet;
 };
 
 template <typename Fn>

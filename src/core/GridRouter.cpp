@@ -394,6 +394,13 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
         const auto& pads = padsByNet[code];
         for (const PcbPad* pad : pads) {
             std::vector<uint32_t> terminals = m_grid.TerminalCells(*pad);
+            // Not where fixed copper of another net keeps tracks out (a track
+            // there would reach past the pad's edge), unless that is all of it.
+            std::vector<uint32_t> open;
+            for (uint32_t cell : terminals) {
+                if (m_grid.TrackPassable(job.ruleSet, code, cell)) open.push_back(cell);
+            }
+            if (!open.empty()) terminals.swap(open);
             // A pad smaller than a cell connects through the nearest cell, whose
             // centre may lie just outside the pad: bridge it with a short stub.
             for (uint32_t cell : terminals) {
@@ -462,6 +469,50 @@ void GridRouter::BuildTerminalGroups(NetJob& job, const std::vector<const PcbPad
         }
     }
 
+    // Kept pre-routed copper: pads its tracks and vias already join form one
+    // group, and a route may end anywhere on that copper. (It is a fixed
+    // obstacle for other nets, so it is never ripped up.)
+    job.keptCopper.clear();
+    job.keptPads.clear();
+    std::vector<std::pair<std::vector<size_t>, std::vector<uint32_t>>> kept; // per piece: its pads and cells
+    if (!m_settings.remove_existing_routing) {
+        const NetCopperPieces pieces = ConnectedCopper(m_board, job.code);
+        std::vector<std::vector<size_t>> piecePads(pieces.count);
+        for (const auto& [pad, piece] : pieces.pads) {
+            const size_t i = std::find(pads.begin(), pads.end(), pad) - pads.begin();
+            if (i == n) continue;
+            if (!piecePads[piece].empty()) parent[find(i)] = find(piecePads[piece].front());
+            piecePads[piece].push_back(i);
+        }
+        std::vector<std::vector<uint32_t>> cells(pieces.count);
+        const double reach = 0.5 * m_grid.Pitch(); // thin copper still covers its nearest cells
+        auto addCells = [&](int piece, Vec2 a, Vec2 b, double radius, LayerMask layers) {
+            if (piecePads[piece].empty()) return; // joins no pad: just copper
+            BBox box;
+            box.Expand(a, std::max(radius, reach));
+            box.Expand(b, std::max(radius, reach));
+            int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            m_grid.NearestCell({box.minX, box.minY}, x0, y0);
+            m_grid.NearestCell({box.maxX, box.maxY}, x1, y1);
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    if (DistancePointToSegment(m_grid.CellCenter(x, y), a, b) > std::max(radius, reach)) continue;
+                    for (int l = 0; l < m_grid.Layers(); ++l) {
+                        const uint32_t c = m_grid.Index(x, y, l);
+                        if (IsOnLayer(layers, l) && m_grid.IsLayerAllowed(l) && m_grid.TrackPassable(job.ruleSet, job.code, c)) {
+                            cells[piece].push_back(c);
+                        }
+                    }
+                }
+            }
+        };
+        for (const auto& [t, piece] : pieces.tracks) addCells(piece, t->start, t->end, t->width * 0.5, LayerBit(t->layer));
+        for (const auto& [v, piece] : pieces.vias) addCells(piece, v->pos, v->pos, v->diameter * 0.5, v->Layers());
+        for (int piece = 0; piece < pieces.count; ++piece) {
+            if (!cells[piece].empty()) kept.emplace_back(std::move(piecePads[piece]), std::move(cells[piece]));
+        }
+    }
+
     // One group per component that holds a pad, in pad order.
     std::map<size_t, size_t> groupOf; // component root -> group
     std::vector<size_t> padGroup(n);
@@ -491,6 +542,12 @@ void GridRouter::BuildTerminalGroups(NetJob& job, const std::vector<const PcbPad
         const auto cells = m_grid.FillCells(*islands[k], job.ruleSet, job.code, stride);
         job.terminals[g].insert(job.terminals[g].end(), cells.begin(), cells.end());
         job.hasPours = true;
+    }
+    for (auto& [piecePads, cells] : kept) {
+        const size_t g = padGroup[piecePads.front()];
+        job.terminals[g].insert(job.terminals[g].end(), cells.begin(), cells.end());
+        job.keptCopper.push_back(std::move(cells));
+        job.keptPads.push_back(std::move(piecePads));
     }
     for (auto& cells : job.terminals) {
         std::sort(cells.begin(), cells.end());
@@ -585,6 +642,18 @@ std::vector<size_t> GridRouter::ConnectedPadGroups(const NetJob& job, const std:
             pourOnly[c] = 0;
             members.push_back(c);
             unite(c, t.front()); // a pad is one piece of copper on all its layers
+        }
+    }
+    for (size_t k = 0; k < job.keptCopper.size(); ++k) { // kept tracks and vias join their pads already
+        const auto& piece = job.keptCopper[k];
+        for (uint32_t c : piece) {
+            add(c);
+            pourOnly[c] = 0;
+            members.push_back(c);
+            unite(c, piece.front());
+        }
+        for (size_t p : job.keptPads[k]) {
+            if (!job.padTerminals[p].empty()) unite(job.padTerminals[p].front(), piece.front());
         }
     }
     if (withPaths) {
@@ -858,7 +927,7 @@ void GridRouter::AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob
                 m_grid.NearestCell(q, x, y);
                 const uint32_t cell = m_grid.Index(x, y, layer);
                 // Must be open space, not more of the pad itself.
-                if (!m_grid.TrackPassable(job.ruleSet, job.code, cell) || m_grid.PadNet()[cell] == job.code) continue;
+                if (!m_grid.TrackPassable(job.ruleSet, job.code, cell) || m_grid.PadNet(job.ruleSet)[cell] == job.code) continue;
                 const Vec2 c = m_grid.CellCenter(x, y);
                 if (copper.GapToOtherNets(pad.pos, q, halfWidth, LayerBit(layer), job.code, search) < required ||
                     copper.GapToOtherNets(q, c, halfWidth, LayerBit(layer), job.code, search) < required) {

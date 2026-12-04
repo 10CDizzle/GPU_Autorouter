@@ -58,8 +58,12 @@ AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNam
                                   "Use copper pours: they connect their net's pads and are refilled around new tracks");
     m_poursCheck->SetValue(defaults.use_copper_pours);
     sizesSizer->Add(m_poursCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
+    m_keepRoutingCheck = new wxCheckBox(sizesPanel, wxID_ANY,
+                                        "Keep the nets' existing tracks and vias; route only what they leave open");
+    m_keepRoutingCheck->SetValue(!defaults.remove_existing_routing);
+    sizesSizer->Add(m_keepRoutingCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
     sizesPanel->SetSizer(sizesSizer);
-    m_notebook->AddPage(sizesPanel, "Sizes & Clearances");
+    m_notebook->AddPage(sizesPanel, "Sizes && Clearances"); // && : a single & would mark a shortcut key
 
     // --- Layers ---
     wxPanel* layersPanel = new wxPanel(m_notebook);
@@ -165,6 +169,7 @@ RoutingSettings AutorouterDialog::GetSettings() const
     s.bend_cost = m_bendCostCtrl->GetValue();
     s.use_net_classes = m_netClassesCheck->GetValue();
     s.use_copper_pours = m_poursCheck->GetValue();
+    s.remove_existing_routing = !m_keepRoutingCheck->GetValue();
     s.preferred_directions = m_directionsCheck->GetValue();
     s.search_backend = m_gpuCheck->GetValue() ? SearchBackend::Cuda : SearchBackend::Cpu;
 

@@ -675,7 +675,7 @@ bool CudaSearch::Init(std::string& error)
     std::vector<int2> packedCells(cells);
     for (int rs = 0; rs < k; ++rs) {
         const std::vector<int32_t>& owner = grid.TrackOwner(rs);
-        const std::vector<int32_t>& padNet = grid.PadNet();
+        const std::vector<int32_t>& padNet = grid.PadNet(rs);
         for (size_t i = 0; i < cells; ++i) packedCells[i] = make_int2(owner[i], padNet[i]);
         int2* cell = nullptr;
         uint32_t* congestion = nullptr;

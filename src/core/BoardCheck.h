@@ -75,6 +75,20 @@ bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*
                     const PourRefill* pours = nullptr);
 
 /**
+ * The connected pieces of a net's copper: its pads, tracks and vias that
+ * touch (as IsNetConnected judges it; zones are ignored). Each item of the
+ * net gets the number of its piece (0, 1, ...), so items with equal numbers
+ * are already joined. Used by the router to keep pre-routed copper.
+ */
+struct NetCopperPieces {
+    std::vector<std::pair<const PcbPad*, int>> pads;
+    std::vector<std::pair<const PcbTrack*, int>> tracks;
+    std::vector<std::pair<const PcbVia*, int>> vias;
+    int count = 0;
+};
+NetCopperPieces ConnectedCopper(const PcbData& board, int netCode);
+
+/**
  * Spatial index over the copper of a board (pads, tracks, vias) for exact
  * clearance queries, e.g. by the router when it places off-grid pad escapes.
  */

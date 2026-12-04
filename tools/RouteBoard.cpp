@@ -2,12 +2,14 @@
 //
 //   RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]
 //              [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions] [--no-net-classes]
-//              [--gpu|--cpu] [--pours|--no-pours] [--target-bound MM] [--save-board]
+//              [--gpu|--cpu] [--pours|--no-pours] [--target-bound MM] [--keep-routing] [--save-board]
 //
 // Prints a summary of the board, routes every routable net with the board's
 // own design rules, checks the result (clearance + connectivity) and writes
 // <name>_before.svg / <name>_after.svg into DIR (default: current directory).
-// --save-board also writes the routed board as DIR/<name>_routed.kicad_pcb.
+// --keep-routing keeps the nets' existing tracks and vias and routes only the
+// connections they leave open. --save-board also writes the routed board as
+// DIR/<name>_routed.kicad_pcb.
 
 #include "core/AutorouterCore.h"
 #include "core/BoardCheck.h"
@@ -30,7 +32,7 @@ int Usage()
     std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n"
                  "                  [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions]\n"
                  "                  [--no-net-classes] [--gpu|--cpu] [--pours|--no-pours] [--target-bound MM]\n"
-                 "                  [--save-board]\n";
+                 "                  [--keep-routing] [--save-board]\n";
     return 2;
 }
 
@@ -54,6 +56,7 @@ int main(int argc, char** argv)
     int directions = -1; // -1: keep the default, 0: off, 1: on
     bool netClasses = true;
     bool saveBoard = false;
+    bool keepRouting = false;
     int poursOption = -1; // -1: keep the default, 0: off, 1: on
     SearchBackend backend = SearchBackend::Auto; // the GPU if there is one
     for (int i = 2; i < argc; ++i) {
@@ -74,6 +77,7 @@ int main(int argc, char** argv)
         else if (arg == "--pours") poursOption = 1;
         else if (arg == "--save-board") saveBoard = true;
         else if (arg == "--target-bound" && i + 1 < argc) targetBound = std::atof(argv[++i]);
+        else if (arg == "--keep-routing") keepRouting = true;
         else return Usage();
     }
 
@@ -127,6 +131,7 @@ int main(int argc, char** argv)
     settings.search_backend = backend;
     if (poursOption >= 0) settings.use_copper_pours = poursOption == 1;
     if (targetBound >= 0) settings.target_bound_mm = targetBound;
+    settings.remove_existing_routing = !keepRouting;
     settings.progress_callback = [](const std::string& msg) { std::cout << "  " << msg << "\n"; };
     const bool onGpu = backend != SearchBackend::Cpu && haveGpu;
     std::cout << "Routing: " << nets.size() << " nets, grid " << Fmt("%.3f", settings.grid_pitch) << " mm, "

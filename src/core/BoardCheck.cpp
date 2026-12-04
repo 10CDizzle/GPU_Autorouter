@@ -15,6 +15,8 @@ struct CopperItem {
     Vec2 a, b;          // capsule axis (a == b for a via)
     double radius = 0.0;
     const PcbPad* pad = nullptr;
+    const PcbTrack* track = nullptr;
+    const PcbVia* via = nullptr;
     std::vector<Vec2> polygon;
     BBox box;
     bool autorouted = false;
@@ -32,6 +34,7 @@ std::vector<CopperItem> CollectCopper(const PcbData& board, int onlyNet = -1)
         item.b = t.end;
         item.radius = t.width * 0.5;
         item.autorouted = t.autorouted;
+        item.track = &t;
         item.box.Expand(t.start, item.radius);
         item.box.Expand(t.end, item.radius);
         items.push_back(std::move(item));
@@ -44,6 +47,7 @@ std::vector<CopperItem> CollectCopper(const PcbData& board, int onlyNet = -1)
         item.a = item.b = v.pos;
         item.radius = v.diameter * 0.5;
         item.autorouted = v.autorouted;
+        item.via = &v;
         item.box.Expand(v.pos, item.radius);
         items.push_back(std::move(item));
     }
@@ -319,6 +323,35 @@ size_t PourRefill::PieceCount() const
     size_t n = 0;
     for (const auto& island : m_impl->islands) n += static_cast<size_t>(island.pieces);
     return n;
+}
+
+NetCopperPieces ConnectedCopper(const PcbData& board, int netCode)
+{
+    const auto items = CollectCopper(board, netCode);
+    std::vector<int> parent(items.size());
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find = [&](int i) {
+        while (parent[i] != i) i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    SpatialHash hash(items, 1.0);
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        hash.Query(items[i].box, [&](int j) {
+            if (j <= i || !(items[i].layers & items[j].layers)) return;
+            if (Gap(items[i], items[j]) <= 1e-6) parent[find(i)] = find(j);
+        });
+    }
+    NetCopperPieces pieces;
+    std::unordered_map<int, int> number; // root -> piece
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        const int piece = number.emplace(find(i), static_cast<int>(number.size())).first->second;
+        const CopperItem& item = items[i];
+        if (item.pad) pieces.pads.emplace_back(item.pad, piece);
+        if (item.track) pieces.tracks.emplace_back(item.track, piece);
+        if (item.via) pieces.vias.emplace_back(item.via, piece);
+    }
+    pieces.count = static_cast<int>(number.size());
+    return pieces;
 }
 
 bool IsNetConnected(const PcbData& board, int netCode, std::vector<const PcbPad*>* isolated, const PourRefill* pours)

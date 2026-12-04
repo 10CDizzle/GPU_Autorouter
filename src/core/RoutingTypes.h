@@ -113,8 +113,10 @@ struct RoutingSettings {
 
     /**
      * Remove the existing tracks and vias of the nets being routed first, so
-     * they are routed from scratch. (Routing around kept pre-routes is not
-     * supported yet.)
+     * they are routed from scratch. When false they are kept as they are:
+     * pads they already join count as connected, new routes may join them
+     * anywhere, and other nets keep clear of them. Only the connections they
+     * leave open are routed (RouteBoard --keep-routing).
      */
     bool remove_existing_routing = true;
 
