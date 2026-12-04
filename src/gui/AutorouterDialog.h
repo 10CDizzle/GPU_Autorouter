@@ -43,5 +43,6 @@ private:
     wxSpinCtrlDouble* m_bendCostCtrl;
     wxCheckBox* m_netClassesCheck;
     wxCheckBox* m_directionsCheck;
+    wxCheckBox* m_gpuCheck;
     wxCheckListBox* m_layerListBox;
 };

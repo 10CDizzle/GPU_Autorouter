@@ -20,6 +20,13 @@ struct NetRules {
     }
 };
 
+/** Which path search runs the routing searches. */
+enum class SearchBackend {
+    Cpu,  // A* on the CPU (reference)
+    Cuda, // GPU wavefront search; falls back to the CPU if unavailable
+    Auto, // the GPU if this build and machine have one, else the CPU
+};
+
 struct RoutingSettings {
     /** Rip-up-and-reroute iterations of the negotiated-congestion loop. */
     int routing_passes = 15;
@@ -53,6 +60,9 @@ struct RoutingSettings {
     bool preferred_directions = false;
     double wrong_way_factor = 1.5;
 
+    /** Back end for the path searches. Results differ slightly between back ends (equal-cost ties). */
+    SearchBackend search_backend = SearchBackend::Cpu;
+
     /** Copper layers the router may use (bit i = layer i). */
     LayerMask allowed_layers = ~LayerMask(0);
 
@@ -80,6 +90,7 @@ struct RoutingStats {
     double search_ms = 0.0;      // inside PathSearch::FindPath (all passes)
     double halo_ms = 0.0;        // claiming and releasing keep-outs
     long long searches = 0;
+    long long search_batches = 0; // PathSearch::FindPaths calls (searches / batches = average batch)
     long long failed_searches = 0;
     long long expansions = 0;        // node expansions in all searches
     long long failed_expansions = 0; // ...of which in searches that found no path

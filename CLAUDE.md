@@ -111,9 +111,11 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   outline + edge clearance, keepouts) are grown by pair clearance + track_width/2 (+0.2 pitch margin)
   into `TrackOwner(rs)` (0 free, net code, -1 blocked); 2D `ViaOwner(rs)` is grown by pair clearance +
   via_diameter/2. `PadNet` lets a net enter its own pads.
-- `PathSearch` / `AStarSearch`: A* over cells with 8-way moves and through-via layer changes; the
-  interface is where a CUDA back end plugs in. Costs come from `SearchCosts` (usage, via usage, history,
-  rule set). `bend_cost` (default 0.2 mm per 45 deg, judged from the parent's direction) straightens
+- `PathSearch` / `AStarSearch`: A* over cells with 8-way moves and through-via layer changes.
+  `PathSearch` is the back-end interface (`CreatePathSearch` picks one from `settings.search_backend`);
+  `FindPaths` runs a batch of independent searches, and the router reports congestion edits through
+  `CongestionChanged` / `HistoryChanged` so a device copy stays in sync. Costs come from `SearchCosts`
+  (usage, via usage, history, rule set). `bend_cost` (default 0.2 mm per 45 deg, judged from the parent's direction) straightens
   routes; `preferred_directions` (default off: it added vias and lowered completion on the samples)
   penalises moves against a layer's axis.
 - `GridRouter`: PathFinder-style negotiated congestion. Nets (shortest first) grow as trees, pad by
@@ -126,6 +128,11 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   a bounded "enclosure probe" (`RegionEnclosed`) from each side; pads proven unreachable in a
   negotiated pass are not searched again. `RoutingResult::stats` breaks down time, searches and
   expansions; `RouteBoard` prints it. Profile: >99% of time is A* search (~3.8 M expansions/s).
+- Batches: nets are routed in batches of up to `PathSearch::BatchSize()` (1 on the CPU, so the order
+  is the classic sequential one). Each step searches one more pad of every net in the batch at once.
+  Negotiated batches only hold nets whose terminal boxes are >= 1 mm apart (letting overlapping nets
+  route blind to each other stopped negotiation converging); strict batches only hold nets whose
+  windows plus the largest keep-out cannot touch, so the output stays clearance-clean.
 - Hemmed-in pads (fine pitch, e.g. USB-C at 0.5 mm) get off-grid escape stubs checked exactly with
   `CopperIndex`; pads smaller than a cell get a micro-stub to their nearest cell.
 - `AutorouterCore::DefaultSettingsFor(board)` uses the board's Default net class
@@ -133,9 +140,12 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
 - `BoardCheck`: independent clearance check and connectivity check (`IsNetConnected`) used to
   validate router output; keep it independent of the grid.
 
-Status (Release, see the `[slow]` test baselines): 100% on Thermal_Camera, ecc83, pic_programmer,
-StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~135 s. Timings are noisy under machine load. All clearance-clean and connected. Tune with `RouteBoard --bend-cost/--via-cost/
---directions/--no-net-classes`.
+Status (Release, CPU, see the `[slow]` test baselines): 100% on Thermal_Camera, ecc83, pic_programmer,
+StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~135 s. GPU (`RouteBoard --gpu`, RTX 4090):
+interf_u 6-10 s vs 18-33 s, A64 384/411 in 55 s, RoyalBlue 49/69 in 8 s. Completion is chaotic:
+a +-10% bend-cost change moves interf_u between 104 and 110 on either back end, so compare back ends
+over several settings, not one run. Timings are noisy under machine load. All clearance-clean and
+connected. Tune with `RouteBoard --bend-cost/--via-cost/--directions/--no-net-classes/--gpu`.
 Copper zones are ignored (not obstacles, not connections); blind vias and keeping pre-routes are not
 supported yet.
 
@@ -151,6 +161,8 @@ libraries - no wxWidgets - which also guards that the core stays wx-free. `tests
 - `RoutingTests.cpp`: synthetic boards with known answers + full Thermal_Camera route, checked for
   clearance and connectivity. `"[slow]"` (hidden) routes every sample board - run it in Release.
 - `BoardCheckTests.cpp`: the checker itself
+- `CudaSearchTests.cpp`: GPU search vs CPU A* on real grids with random congestion (same reachability,
+  legal paths, comparable cost), and incremental congestion updates
 - `TestBoards.h`: board discovery and `LoadBoardCached()` - Catch2 re-runs a test case per leaf
   SECTION, so always load boards through the cache.
 
@@ -167,9 +179,24 @@ Link targets: `wx::core`, `wx::base`. Only `src/gui/` may include wx headers.
 
 ## CUDA Support
 
-CMake enables the CUDA language if the toolkit is found (CUDA 12.9 is installed on the dev machine).
-No kernels yet. Core headers must stay free of wx and other host-only dependencies so they can be
-included from `.cu` files.
+CMake enables the CUDA language if the toolkit is found (CUDA 12.9 and an RTX 4090 on the dev machine;
+`CMAKE_CUDA_ARCHITECTURES` defaults to `native`, the existing build tree uses 89). `src/core/CudaSearch.cu`
+is then compiled into AutorouterCore with `AUTOROUTER_HAS_CUDA`; without CUDA, `SearchBackend::Cuda`
+falls back to the CPU. Core headers must stay free of wx and CUDA headers (`CudaSearch.h` is plain C++).
+
+`CudaSearch` (one thread block per search, up to one per SM, each with its own scratch):
+- Near-far label-correcting wavefront with A* pruning, same cost model as `AStarSearch`. Labels are
+  64-bit `cost << 32 | parent` updated with `atomicMin`; cells beyond the current f band wait in a
+  far list (band width `AUTOROUTER_CUDA_DELTA`, default 32 pitches). Enclosure probes for strict
+  searches run on the CPU (`AStarSearch::ProvenUnreachable`).
+- Device maps per rule set are packed: `int2 (owner, padNet)` and `uint32 usage | history << 16`
+  (history in 1/1024 fixed point); usage edits are scattered incrementally, history changes recopy.
+- A round is bound by one SM's scattered-memory throughput (~25k cycles for ~270 expansions on 2
+  layers), so the speed-up comes from batches; on dense boards batches average only 1.1-1.4 nets.
+- Diagnostics: `AUTOROUTER_CUDA_STATS=1` prints rounds, launches and cycles; `AUTOROUTER_CUDA_SLOTS`
+  caps concurrent searches; `AUTOROUTER_BATCH_SEPARATION` (mm, negative = ignore overlap) is an
+  experiment knob for negotiated batches.
+- `tests/CudaSearchTests.cpp` (`[cuda]`, skipped without a device) checks it against the CPU A*.
 
 ## Code Organization Principles
 

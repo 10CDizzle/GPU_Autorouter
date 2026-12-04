@@ -2,6 +2,7 @@
 //
 //   RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]
 //              [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions] [--no-net-classes]
+//              [--gpu|--cpu]
 //
 // Prints a summary of the board, routes every routable net with the board's
 // own design rules, checks the result (clearance + connectivity) and writes
@@ -25,7 +26,7 @@ int Usage()
 {
     std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n"
                  "                  [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions]\n"
-                 "                  [--no-net-classes]\n";
+                 "                  [--no-net-classes] [--gpu|--cpu]\n";
     return 2;
 }
 
@@ -48,6 +49,7 @@ int main(int argc, char** argv)
     double viaCost = -1, bendCost = -1, wrongWay = -1;
     int directions = -1; // -1: keep the default, 0: off, 1: on
     bool netClasses = true;
+    SearchBackend backend = SearchBackend::Cpu;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--out-dir" && i + 1 < argc) outDir = fs::u8path(argv[++i]);
@@ -60,6 +62,8 @@ int main(int argc, char** argv)
         else if (arg == "--no-directions") directions = 0;
         else if (arg == "--directions") directions = 1;
         else if (arg == "--no-net-classes") netClasses = false;
+        else if (arg == "--gpu") backend = SearchBackend::Cuda;
+        else if (arg == "--cpu") backend = SearchBackend::Cpu;
         else return Usage();
     }
 
@@ -105,6 +109,7 @@ int main(int argc, char** argv)
     if (wrongWay >= 0) settings.wrong_way_factor = wrongWay;
     if (directions >= 0) settings.preferred_directions = directions == 1;
     settings.use_net_classes = netClasses;
+    settings.search_backend = backend;
     settings.progress_callback = [](const std::string& msg) { std::cout << "  " << msg << "\n"; };
     std::cout << "Routing: " << nets.size() << " nets, grid " << Fmt("%.3f", settings.grid_pitch) << " mm, "
               << settings.routing_passes << " passes\n";
@@ -133,7 +138,8 @@ int main(int argc, char** argv)
     const RoutingStats& st = result.stats;
     std::cout << "Phases:  " << Fmt("grid %.0f ms, prepare %.0f ms, negotiate %.0f ms, ", st.grid_ms, st.prepare_ms, st.negotiate_ms)
               << Fmt("strict %.0f ms, emit %.0f ms", st.strict_ms, st.emit_ms) << "\n"
-              << "Search:  " << st.searches << " searches (" << st.failed_searches << " failed, "
+              << "Search:  " << st.searches << " searches in " << st.search_batches << " batches ("
+              << st.failed_searches << " failed, "
               << st.strict_failed_searches << Fmt(" of them strict in %.0f ms; ", st.strict_failed_ms)
               << st.skipped_searches << " skipped as known unreachable, " << st.probe_rejections
               << " settled by the enclosure probe), "

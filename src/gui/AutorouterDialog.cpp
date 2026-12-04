@@ -1,4 +1,5 @@
 #include "gui/AutorouterDialog.h"
+#include "core/PathSearch.h"
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 
@@ -80,6 +81,14 @@ AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNam
     m_directionsCheck = new wxCheckBox(advancedPanel, wxID_ANY, "Preferred layer directions (experimental)");
     m_directionsCheck->SetValue(defaults.preferred_directions);
     advancedSizer->Add(m_directionsCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
+    std::string gpuName;
+    const bool gpuAvailable = CudaSearchAvailable(&gpuName);
+    m_gpuCheck = new wxCheckBox(advancedPanel, wxID_ANY,
+                                gpuAvailable ? wxString::FromUTF8("Search on the GPU (" + gpuName + ")")
+                                             : wxString::FromUTF8("Search on the GPU (unavailable: " + gpuName + ")"));
+    m_gpuCheck->SetValue(gpuAvailable && defaults.search_backend != SearchBackend::Cpu);
+    m_gpuCheck->Enable(gpuAvailable);
+    advancedSizer->Add(m_gpuCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
     advancedSizer->Add(new wxStaticText(advancedPanel, wxID_ANY,
                                         "A finer grid fits more routes but uses more memory and time."),
                        0, wxLEFT | wxRIGHT, 10);
@@ -152,6 +161,7 @@ RoutingSettings AutorouterDialog::GetSettings() const
     s.bend_cost = m_bendCostCtrl->GetValue();
     s.use_net_classes = m_netClassesCheck->GetValue();
     s.preferred_directions = m_directionsCheck->GetValue();
+    s.search_backend = m_gpuCheck->GetValue() ? SearchBackend::Cuda : SearchBackend::Cpu;
 
     wxArrayInt layers;
     m_layerListBox->GetCheckedItems(layers);

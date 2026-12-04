@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <set>
@@ -27,6 +28,10 @@ constexpr size_t kHemmedInCells = 200;
 constexpr double kStrictWindowMarginMm = 5.0;
 // How far beyond the pad edge an escape stub may reach (mm).
 constexpr double kEscapeMaxLength = 2.0;
+// Nets routed in the same batch of a negotiated pass keep at least this far apart (mm).
+constexpr double kBatchSeparationMm = 1.0;
+// How many pending nets a batch may look past to find non-overlapping ones (x batch size).
+constexpr size_t kBatchLookahead = 8;
 } // namespace
 
 GridRouter::GridRouter(PcbData& board, const RoutingSettings& settings)
@@ -82,15 +87,23 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     m_history.assign(cells, 0.0f);
     m_haloStamp.assign(cells, 0);
     m_planarStamp.assign(m_grid.PlanarCount(), 0);
-    m_search = std::make_unique<AStarSearch>(m_grid, m_settings);
+    std::string note;
+    m_search = CreatePathSearch(m_grid, m_settings, &note);
+    if (!note.empty()) Report(note);
+    if (m_settings.search_backend != SearchBackend::Cpu) Report(std::string("Search back end: ") + m_search->Name());
 
     const double pitch = m_grid.Pitch();
     const double margin = kDynamicMarginPitches * pitch;
+    m_maxHaloRadius = 0.0;
     auto table = [&](auto radius) {
         std::vector<std::vector<Disk>> t(k, std::vector<Disk>(k));
-        for (size_t a = 0; a < k; ++a)
-            for (size_t b = 0; b < k; ++b)
-                t[a][b] = DiskOffsets(radius(ruleSets[a], ruleSets[b]) + margin, pitch);
+        for (size_t a = 0; a < k; ++a) {
+            for (size_t b = 0; b < k; ++b) {
+                const double r = radius(ruleSets[a], ruleSets[b]) + margin;
+                m_maxHaloRadius = std::max(m_maxHaloRadius, r);
+                t[a][b] = DiskOffsets(r, pitch);
+            }
+        }
         return t;
     };
     auto clear = [](const NetRules& a, const NetRules& b) { return std::max(a.clearance, b.clearance); };
@@ -122,12 +135,15 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     for (int pass = 0; pass < passes && !toRoute.empty(); ++pass) {
         result.passes_used = pass + 1;
         size_t done = 0;
-        for (NetJob* job : toRoute) {
-            if (Cancelled()) break;
-            RipUp(*job);
-            RouteNet(*job, /*strict=*/false);
-            ClaimHalo(*job);
-            if (++done % 50 == 0) {
+        std::vector<NetJob*> pending = toRoute;
+        while (!pending.empty() && !Cancelled()) {
+            const std::vector<NetJob*> batch = TakeBatch(pending, /*strict=*/false);
+            for (NetJob* job : batch) RipUp(*job);
+            RouteNets(batch, /*strict=*/false);
+            for (NetJob* job : batch) ClaimHalo(*job);
+            const size_t before = done;
+            done += batch.size();
+            if (done / 50 != before / 50) {
                 Report("Pass " + std::to_string(pass + 1) + ": routed " + std::to_string(done) + " of " +
                        std::to_string(toRoute.size()) + " nets");
             }
@@ -141,6 +157,7 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
             toRoute.push_back(&job);
             for (uint32_t cell : conflicts) m_history[cell] += kHistoryIncrement;
         }
+        m_search->HistoryChanged();
         Report("Pass " + std::to_string(pass + 1) + ": " + std::to_string(toRoute.size()) +
                " nets in conflict");
         m_presentFactor *= kPresentGrowth;
@@ -157,9 +174,11 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     if (!conflicted.empty() && !Cancelled()) {
         Report("Final pass: rerouting " + std::to_string(conflicted.size()) + " conflicting nets strictly");
         for (NetJob* job : conflicted) RipUp(*job);
-        for (NetJob* job : conflicted) {
-            RouteNet(*job, /*strict=*/true);
-            ClaimHalo(*job);
+        std::vector<NetJob*> pending = conflicted;
+        while (!pending.empty()) {
+            const std::vector<NetJob*> batch = TakeBatch(pending, /*strict=*/true);
+            RouteNets(batch, /*strict=*/true);
+            for (NetJob* job : batch) ClaimHalo(*job);
         }
     }
 
@@ -229,6 +248,7 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
                 AddEscapes(*pad, *copper, job, terminals);
                 if (job.escapes.size() > before) ++escaped;
             }
+            for (uint32_t cell : terminals) job.terminalBox.Expand(m_grid.CellCenter(m_grid.XOf(cell), m_grid.YOf(cell)));
             job.terminals.push_back(std::move(terminals));
             job.padCenters.push_back(pad->pos);
             job.unreachable.push_back(0);
@@ -327,17 +347,20 @@ void GridRouter::UseStubAt(NetJob& job, uint32_t cell)
     job.usedStubs.push_back(it->second);
 }
 
-void GridRouter::RouteNet(NetJob& job, bool strict)
+bool GridRouter::BeginNet(NetSearch& state, NetJob& job, bool strict)
 {
+    state.job = &job;
+    state.strict = strict;
     job.paths.clear();
     job.usedStubs.clear();
     const size_t n = job.terminals.size();
     if (n < 2) {
         job.complete = true;
-        return;
+        return false;
     }
 
-    SearchCosts costs;
+    SearchCosts& costs = state.costs;
+    costs = SearchCosts{};
     costs.usage = m_usage[job.ruleSet].data();
     costs.viaUsage = m_viaUsage[job.ruleSet].data();
     costs.ruleSet = job.ruleSet;
@@ -346,51 +369,61 @@ void GridRouter::RouteNet(NetJob& job, bool strict)
     costs.strict = strict;
 
     // Pads with no usable cell (e.g. only on disabled layers) can never connect.
-    std::vector<char> connected(n, 0), failed(n, 0);
-    for (size_t i = 0; i < n; ++i) failed[i] = job.terminals[i].empty() ? 1 : 0;
-
-    const size_t root = std::find(failed.begin(), failed.end(), 0) - failed.begin();
-    if (root == n) {
+    state.connected.assign(n, 0);
+    state.failed.assign(n, 0);
+    for (size_t i = 0; i < n; ++i) state.failed[i] = job.terminals[i].empty() ? 1 : 0;
+    state.root = std::find(state.failed.begin(), state.failed.end(), 0) - state.failed.begin();
+    if (state.root == n) {
         job.complete = false;
-        return;
+        return false;
     }
-    connected[root] = 1;
-    std::vector<uint32_t> tree = job.terminals[root];
+    state.connected[state.root] = 1;
+    state.tree = job.terminals[state.root];
+    return true;
+}
 
-    std::vector<uint32_t> path;
+bool GridRouter::NextTarget(NetSearch& state)
+{
+    NetJob& job = *state.job;
+    const size_t n = job.terminals.size();
+    SearchCosts& costs = state.costs;
     while (true) {
         // Nearest unconnected pad to any connected pad.
         size_t next = n;
         double best = std::numeric_limits<double>::infinity();
         for (size_t j = 0; j < n; ++j) {
-            if (connected[j] || failed[j]) continue;
+            if (state.connected[j] || state.failed[j]) continue;
             for (size_t i = 0; i < n; ++i) {
-                if (!connected[i]) continue;
+                if (!state.connected[i]) continue;
                 const double d = Distance(job.padCenters[i], job.padCenters[j]);
                 if (d < best) { best = d; next = j; }
             }
         }
-        if (next == n) break;
+        if (next == n) {
+            job.complete = std::all_of(state.connected.begin(), state.connected.end(), [](char c) { return c != 0; });
+            return false;
+        }
 
         // In negotiated mode congestion only costs, never blocks, and the tree
         // always lies in the root pad's region: a pad unreachable once stays so.
         if (job.unreachable[next]) {
             ++m_stats.skipped_searches;
-            failed[next] = 1;
+            state.failed[next] = 1;
             continue;
         }
+        state.next = next;
 
         // Strict (legalising) searches repair local conflicts: confine them to
         // the target pad and its nearest connected pad, with a generous margin,
         // instead of flooding the whole board when no legal route exists.
         costs.windowX0 = costs.windowY0 = 0;
         costs.windowX1 = costs.windowY1 = std::numeric_limits<int>::max();
-        if (strict) {
-            size_t nearest = root;
+        if (state.strict) {
+            size_t nearest = state.root;
             double nearestDist = std::numeric_limits<double>::infinity();
             for (size_t i = 0; i < n; ++i) {
                 const double d = Distance(job.padCenters[i], job.padCenters[next]);
-                if (connected[i] && d < nearestDist) { nearestDist = d; nearest = i; }
+                if (state.connected[i] && d < nearestDist) { nearestDist = d; nearest = i; }
             }
             BBox window;
             for (uint32_t t : job.terminals[next]) window.Expand(m_grid.CellCenter(m_grid.XOf(t), m_grid.YOf(t)));
@@ -399,38 +432,125 @@ void GridRouter::RouteNet(NetJob& job, bool strict)
             m_grid.NearestCell({window.minX, window.minY}, costs.windowX0, costs.windowY0);
             m_grid.NearestCell({window.maxX, window.maxY}, costs.windowX1, costs.windowY1);
         }
-
-        const auto searchStart = Clock::now();
-        const uint64_t expansionsBefore = m_search->Expansions();
-        const bool found = m_search->FindPath(job.code, tree, job.terminals[next], costs, path);
-        const double searchMs = MsSince(searchStart);
-        const long long expansions = static_cast<long long>(m_search->Expansions() - expansionsBefore);
-        ++m_stats.searches;
-        m_stats.search_ms += searchMs;
-        m_stats.expansions += expansions;
-        if (!found) {
-            ++m_stats.failed_searches;
-            m_stats.failed_expansions += expansions;
-            m_stats.failed_search_ms += searchMs;
-            if (strict) {
-                ++m_stats.strict_failed_searches;
-                m_stats.strict_failed_ms += searchMs;
-            } else {
-                job.unreachable[next] = 1;
-            }
-            failed[next] = 1;
-            continue;
-        }
-        tree.insert(tree.end(), path.begin(), path.end());
-        tree.insert(tree.end(), job.terminals[next].begin(), job.terminals[next].end());
-        connected[next] = 1;
-        // Paths that start or end on an escape cell need that pad's stub.
-        UseStubAt(job, path.front());
-        UseStubAt(job, path.back());
-        if (path.size() > 1) job.paths.push_back(path);
+        return true;
     }
+}
 
-    job.complete = std::all_of(connected.begin(), connected.end(), [](char c) { return c != 0; });
+void GridRouter::FinishSearch(NetSearch& state, SearchRequest& request, double searchMs)
+{
+    NetJob& job = *state.job;
+    const size_t next = state.next;
+    const long long expansions = static_cast<long long>(request.expansions);
+    ++m_stats.searches;
+    m_stats.search_ms += searchMs;
+    m_stats.expansions += expansions;
+    if (!request.found) {
+        ++m_stats.failed_searches;
+        m_stats.failed_expansions += expansions;
+        m_stats.failed_search_ms += searchMs;
+        if (state.strict) {
+            ++m_stats.strict_failed_searches;
+            m_stats.strict_failed_ms += searchMs;
+        } else {
+            job.unreachable[next] = 1;
+        }
+        state.failed[next] = 1;
+        return;
+    }
+    const std::vector<uint32_t>& path = request.path;
+    state.tree.insert(state.tree.end(), path.begin(), path.end());
+    state.tree.insert(state.tree.end(), job.terminals[next].begin(), job.terminals[next].end());
+    state.connected[next] = 1;
+    // Paths that start or end on an escape cell need that pad's stub.
+    UseStubAt(job, path.front());
+    UseStubAt(job, path.back());
+    if (path.size() > 1) job.paths.push_back(path);
+}
+
+void GridRouter::RouteNets(const std::vector<NetJob*>& jobs, bool strict)
+{
+    std::vector<NetSearch> states(jobs.size());
+    std::vector<size_t> active;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        if (BeginNet(states[i], *jobs[i], strict) && NextTarget(states[i])) active.push_back(i);
+    }
+    std::vector<SearchRequest> requests;
+    while (!active.empty()) {
+        requests.assign(active.size(), SearchRequest{});
+        for (size_t j = 0; j < active.size(); ++j) {
+            const NetSearch& state = states[active[j]];
+            requests[j].net = state.job->code;
+            requests[j].sources = &state.tree;
+            requests[j].targets = &state.job->terminals[state.next];
+            requests[j].costs = state.costs;
+        }
+        const auto start = Clock::now();
+        m_search->FindPaths(requests);
+        // Searches of a batch run together: share its time out evenly.
+        const double ms = MsSince(start) / static_cast<double>(requests.size());
+        ++m_stats.search_batches;
+
+        std::vector<size_t> stillActive;
+        for (size_t j = 0; j < active.size(); ++j) {
+            NetSearch& state = states[active[j]];
+            FinishSearch(state, requests[j], ms);
+            if (NextTarget(state)) stillActive.push_back(active[j]);
+        }
+        active.swap(stillActive);
+    }
+}
+
+BBox GridRouter::BatchArea(const NetJob& job, bool strict) const
+{
+    BBox area = job.terminalBox;
+    if (!area.IsValid()) return area;
+    if (strict) {
+        // Every strict window of this net lies within the terminal box grown
+        // like the windows themselves; its keep-outs reach a halo further.
+        area.Inflate(std::max(kStrictWindowMarginMm, 0.5 * std::max(area.Width(), area.Height())) +
+                     m_maxHaloRadius + m_grid.Pitch());
+    } else {
+        static const double separation = [] {
+            const char* env = std::getenv("AUTOROUTER_BATCH_SEPARATION");
+            return env ? std::atof(env) : kBatchSeparationMm;
+        }();
+        if (separation < 0) return BBox{}; // experiment: negotiated batches ignore overlap
+        area.Inflate(0.5 * separation);
+    }
+    return area;
+}
+
+std::vector<GridRouter::NetJob*> GridRouter::TakeBatch(std::vector<NetJob*>& pending, bool strict) const
+{
+    const size_t maxSize = static_cast<size_t>(std::max(1, m_search->BatchSize()));
+    std::vector<NetJob*> batch;
+    if (maxSize == 1) {
+        batch.push_back(pending.front());
+        pending.erase(pending.begin());
+        return batch;
+    }
+    std::vector<BBox> areas;
+    std::vector<char> taken(pending.size(), 0);
+    const size_t lookahead = std::min(pending.size(), maxSize * kBatchLookahead);
+    for (size_t i = 0; i < lookahead && batch.size() < maxSize; ++i) {
+        const BBox area = BatchArea(*pending[i], strict);
+        bool overlaps = false;
+        for (const BBox& other : areas) {
+            if (!area.IsValid() || !other.IsValid()) continue;
+            overlaps |= area.minX <= other.maxX && other.minX <= area.maxX && area.minY <= other.maxY &&
+                        other.minY <= area.maxY;
+        }
+        if (overlaps) continue;
+        batch.push_back(pending[i]);
+        areas.push_back(area);
+        taken[i] = 1;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        if (!taken[i]) pending[out++] = pending[i];
+    }
+    pending.resize(out);
+    return batch;
 }
 
 bool GridRouter::IsViaCell(const std::vector<uint32_t>& path, size_t i) const
@@ -506,6 +626,7 @@ void GridRouter::ClaimHalo(NetJob& job)
                 claimViaDisk(x, y, m_trackViaBlock[a][k]);
             }
         }
+        m_search->CongestionChanged(k, job.halo[k], job.viaHalo[k]);
     }
 }
 
@@ -523,6 +644,7 @@ void GridRouter::RipUp(NetJob& job)
         for (uint32_t cell : job.viaHalo[k]) {
             if (m_viaUsage[k][cell] > 0) --m_viaUsage[k][cell];
         }
+        m_search->CongestionChanged(static_cast<int>(k), job.halo[k], job.viaHalo[k]);
         job.halo[k].clear();
         job.viaHalo[k].clear();
     }

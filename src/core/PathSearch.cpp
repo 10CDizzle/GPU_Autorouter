@@ -1,4 +1,7 @@
 #include "core/PathSearch.h"
+#ifdef AUTOROUTER_HAS_CUDA
+#include "core/CudaSearch.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -42,11 +45,9 @@ std::vector<std::pair<int, int>> DiskOffsets(double radius, double pitch)
     return offsets;
 }
 
-AStarSearch::AStarSearch(const RoutingGrid& grid, const RoutingSettings& settings)
-    : m_grid(grid),
-      m_viaCost(static_cast<float>(settings.via_cost)),
-      m_bendCost(static_cast<float>(std::max(0.0, settings.bend_cost)))
+std::vector<std::array<float, 8>> DirectionFactors(const RoutingGrid& grid, const RoutingSettings& settings)
 {
+    std::vector<std::array<float, 8>> factors;
     // Preferred directions only make sense with more than one usable layer.
     int usable = 0;
     for (int l = 0; l < grid.Layers(); ++l) usable += grid.IsLayerAllowed(l) ? 1 : 0;
@@ -62,8 +63,17 @@ AStarSearch::AStarSearch(const RoutingGrid& grid, const RoutingSettings& setting
                 factor[i] = diagonal ? 0.5f * (1.0f + wrongWay) : (along ? 1.0f : wrongWay);
             }
         }
-        m_directionFactor.push_back(factor);
+        factors.push_back(factor);
     }
+    return factors;
+}
+
+AStarSearch::AStarSearch(const RoutingGrid& grid, const RoutingSettings& settings)
+    : m_grid(grid),
+      m_viaCost(static_cast<float>(settings.via_cost)),
+      m_bendCost(static_cast<float>(std::max(0.0, settings.bend_cost)))
+{
+    m_directionFactor = DirectionFactors(grid, settings);
 
     const size_t n = grid.CellCount();
     m_g.resize(n);
@@ -135,19 +145,26 @@ bool AStarSearch::RegionEnclosed(int net, const std::vector<uint32_t>& start, co
     return true; // flood exhausted without touching the goal
 }
 
+bool AStarSearch::ProvenUnreachable(int net, const std::vector<uint32_t>& sources,
+                                    const std::vector<uint32_t>& targets, const SearchCosts& costs)
+{
+    // Strict searches that fail would flood everything reachable. Usually one
+    // side is walled in by other nets: a small bounded probe from each side
+    // proves that cheaply.
+    if (!costs.strict) return false;
+    if (RegionEnclosed(net, targets, sources, costs) || RegionEnclosed(net, sources, targets, costs)) {
+        ++m_probeRejections;
+        return true;
+    }
+    return false;
+}
+
 bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const std::vector<uint32_t>& targets,
                            const SearchCosts& costs, std::vector<uint32_t>& path)
 {
     path.clear();
     if (sources.empty() || targets.empty()) return false;
-    // Strict searches that fail would flood everything reachable. Usually one
-    // side is walled in by other nets: a small bounded probe from each side
-    // proves that cheaply.
-    if (costs.strict &&
-        (RegionEnclosed(net, targets, sources, costs) || RegionEnclosed(net, sources, targets, costs))) {
-        ++m_probeRejections;
-        return false;
-    }
+    if (costs.strict && ProvenUnreachable(net, sources, targets, costs)) return false;
     NextGeneration();
     const uint32_t gen = m_generation, open = gen << 1, closed = (gen << 1) | 1u;
     const float pitch = static_cast<float>(m_grid.Pitch());
@@ -267,4 +284,34 @@ bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const 
         }
     }
     return false;
+}
+
+std::unique_ptr<PathSearch> CreatePathSearch(const RoutingGrid& grid, const RoutingSettings& settings, std::string* note)
+{
+    if (note) note->clear();
+    if (settings.search_backend != SearchBackend::Cpu) {
+#ifdef AUTOROUTER_HAS_CUDA
+        std::string error;
+        if (auto gpu = CreateCudaSearch(grid, settings, error)) return gpu;
+        if (note) *note = "GPU search unavailable (" + error + "); using the CPU.";
+#else
+        if (note && settings.search_backend == SearchBackend::Cuda) {
+            *note = "This build has no CUDA support; using the CPU.";
+        }
+#endif
+    }
+    return std::make_unique<AStarSearch>(grid, settings);
+}
+
+bool CudaSearchAvailable(std::string* description)
+{
+#ifdef AUTOROUTER_HAS_CUDA
+    std::string text;
+    const bool ok = QueryCudaDevice(text);
+    if (description) *description = text;
+    return ok;
+#else
+    if (description) *description = "built without CUDA";
+    return false;
+#endif
 }

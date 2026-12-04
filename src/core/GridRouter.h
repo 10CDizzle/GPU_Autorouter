@@ -52,6 +52,7 @@ private:
         std::vector<Vec2> padCenters;
         std::vector<char> unreachable;                // per pad: proven unreachable from the root (fixed obstacles)
         double span = 0.0;                            // half-perimeter of pad bounding box
+        BBox terminalBox;                             // bounding box of all terminal cell centres
         std::vector<std::vector<uint32_t>> paths;     // routed connections
         int ruleSet = 0;                              // index into m_grid's rule sets
         NetRules rules;
@@ -65,7 +66,32 @@ private:
     bool IsHemmedIn(int rs, int net, const std::vector<uint32_t>& cells) const;
     void AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob& job, std::vector<uint32_t>& terminals);
     void UseStubAt(NetJob& job, uint32_t cell);
-    void RouteNet(NetJob& job, bool strict);
+    /** A net being connected pad by pad: one search per step. */
+    struct NetSearch {
+        NetJob* job = nullptr;
+        bool strict = false;
+        std::vector<char> connected, failed;
+        std::vector<uint32_t> tree; // cells of everything connected so far
+        size_t root = 0, next = 0;  // first pad; pad being searched for
+        SearchCosts costs;
+    };
+    /** Starts routing a net (dropping its old paths). False if there is nothing to search. */
+    bool BeginNet(NetSearch& state, NetJob& job, bool strict);
+    /** Picks the next pad to connect and sets up its search. False when the net is finished. */
+    bool NextTarget(NetSearch& state);
+    void FinishSearch(NetSearch& state, SearchRequest& request, double searchMs);
+    /**
+     * Routes the nets together: each step searches for one more pad of every
+     * unfinished net, all in one PathSearch::FindPaths batch.
+     */
+    void RouteNets(const std::vector<NetJob*>& jobs, bool strict);
+    /**
+     * Takes up to the back end's batch size of nets from the front of
+     * `pending` whose areas do not overlap (strict: whose search windows plus
+     * keep-outs cannot touch, so they cannot affect each other at all).
+     */
+    std::vector<NetJob*> TakeBatch(std::vector<NetJob*>& pending, bool strict) const;
+    BBox BatchArea(const NetJob& job, bool strict) const;
     void RipUp(NetJob& job);
     void ClaimHalo(NetJob& job);
     /** Cells where the net's paths sit inside another net's halo. */
@@ -79,7 +105,7 @@ private:
     RoutingSettings m_settings;
     RoutingStats m_stats;
     RoutingGrid m_grid;
-    std::unique_ptr<AStarSearch> m_search;
+    std::unique_ptr<PathSearch> m_search;
     std::vector<NetJob> m_jobs;
 
     // Per rule set k: where routed nets forbid track centrelines (3D) and via
@@ -100,6 +126,7 @@ private:
     std::vector<std::vector<Disk>> m_trackViaBlock; // track -> other via centres
     std::vector<std::vector<Disk>> m_viaViaBlock;   // via -> other via centres
     double m_maxClearance = 0.0;                    // largest clearance of any net (for escape checks)
+    double m_maxHaloRadius = 0.0;                   // largest keep-out disk radius (mm)
 };
 
 #endif // CORE_GRID_ROUTER_H
