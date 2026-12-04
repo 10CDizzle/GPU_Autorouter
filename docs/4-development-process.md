@@ -100,8 +100,9 @@ the GPU's slightly lower single-run number was within that range, not a quality 
 
 Negative results are recorded where the next person will look: in the code, next to the switch
 that turns the idea back on, with the numbers. Examples are preferred layer directions (more vias,
-lower completion), overlapping GPU batches (negotiation stops converging) and several pads per net
-per step (no faster). Rejected ideas stay available as experiment switches; they don't clutter the
+lower completion), overlapping GPU batches (negotiation stops converging), several pads per net
+per step (no faster), and copper pours as fixed obstacles or with a crossing cost (both lower
+completion; see the case study below). Rejected ideas stay available as experiment switches; they don't clutter the
 default path.
 
 ### 8. Make it visible
@@ -124,6 +125,69 @@ board in one go. The desktop app shows the same thing live and can highlight any
 - **Decisions with trade-offs are made explicitly.** For example: plain C++ types in the core
   instead of wx types, the order of the work, and making the GPU the default only once it was ahead
   on every board.
+
+## Case study: copper pours
+
+The copper-pour feature shows the whole process on one problem, including a hypothesis that turned
+out to be only partly right.
+
+**The hypothesis.** The docs' roadmap said: on the large boards, some unrouted nets are ones the
+designers connected through copper pours (planes), so using pours should raise completion.
+
+**First attempt: treat the stored fill as fixed copper.** Pours connect their net and block every
+other net. Measured on five boards, completion collapsed: A64 went from 391 to 240 nets, RoyalBlue
+from 48 to 9, Thermal_Camera from 49 to 24. The stored fill leaves gaps exactly where the original
+tracks ran; once the pour's own clearance is added, those corridors are too narrow to reroute
+through. Rejected within an hour, with the numbers recorded.
+
+**Second attempt: refill, as KiCad does.** Pours are not obstacles. Other nets route through them
+and the pour gives way, and the router recomputes after routing which pads each pour still joins.
+That only means something if it is checked, so the independent checker got its own refill (a
+0.05 mm raster, separate from the router's grid). It immediately caught two router bugs: diagonal
+"pinch points" counted as copper, and long tracks that crossed an island without ending near it
+were ignored by the check itself.
+
+**A surprise in the data.** RoyalBlue suddenly had 51 "pour nets". Looking at the file showed why:
+263 of its 269 zones are *teardrops*, small fillets KiCad 7+ stores as zones. They belong to the old
+routing, so they are now recognised and ignored.
+
+**Making the pour negotiate.** Ground kept failing, because other nets cut the plane it relied on
+late in routing, at no cost to them. Two ideas were measured:
+
+- An extra cost for crossing any pour made things worse.
+- Claiming the *corridors* through the pour that actually join ground's pads, like tracks, made
+  cutting them a negotiated conflict. That fixed ground on interf_u in every run.
+
+**The verdict, on the deterministic CPU router** (GPU runs were too noisy to decide this):
+
+| Board | Nets routed (pours on / off) | Copper saved |
+|---|---|---|
+| interf_u | 106 / 110 | 9% |
+| RoyalBlue | 46 / 48 | 23% |
+| A64 | 384 / 391 | 5% |
+| StickHub | 44 / 45 | 25% |
+| Thermal_Camera, pic_programmer, ecc83 | 100% / 100% | 15-36% |
+
+The hypothesis was half right. The six power nets A64 could not finish **do** connect through their
+planes with pours on. But A64's remaining failures are mostly memory and processor signals around
+its BGA, not power nets. With pours, the ground pins under the BGA, where other nets' vias perforate
+the planes, often can't count on the plane and need tracks of their own. Overall completion is lower
+on dense boards.
+
+**The decision.** Pours are implemented, tested, and **off by default**. Routing without them still
+gives a valid board, because KiCad refills the pours around the tracks; turning them on trades a few
+nets for much less copper. A dedicated full-board test holds the pour baselines so the feature
+can't quietly regress, and the next step is recorded on the roadmap: a finer model of the plane
+copper between BGA vias.
+
+What this shows about the process:
+
+- **Measure the idea, not just the code.** The feature works and is verified; whether it should be
+  the default is a separate, empirical question.
+- **Use the deterministic reference to decide.** The GPU's run-to-run spread was larger than the
+  effect being measured.
+- **Look at the data when a number surprises you.** That is how the teardrops were found.
+- **An independent check pays for itself.** It found real bugs on the first day.
 
 ## A typical change, end to end
 
