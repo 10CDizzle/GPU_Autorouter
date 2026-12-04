@@ -120,8 +120,12 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   pad. Each routed net claims keep-out "halos" into every rule set's `m_usage[k]` (3D, track
   centrelines) and `m_viaUsage[k]` (2D, via centres), sized for the pair, with a 0.5 pitch margin
   for diagonal steps; a search only reads its own rule set's maps. Conflicting nets are ripped up and
-  rerouted for `routing_passes` with growing present/history costs, then a final strict pass treats
-  halos as hard obstacles so the output is clearance-clean.
+  rerouted for `routing_passes` (default 15) with growing present/history costs, then a final strict
+  pass treats halos as hard obstacles so the output is clearance-clean. Strict searches are confined
+  to a window around the target pad and its nearest connected pad (>= 5 mm margin) and are preceded by
+  a bounded "enclosure probe" (`RegionEnclosed`) from each side; pads proven unreachable in a
+  negotiated pass are not searched again. `RoutingResult::stats` breaks down time, searches and
+  expansions; `RouteBoard` prints it. Profile: >99% of time is A* search (~3.8 M expansions/s).
 - Hemmed-in pads (fine pitch, e.g. USB-C at 0.5 mm) get off-grid escape stubs checked exactly with
   `CopperIndex`; pads smaller than a cell get a micro-stub to their nearest cell.
 - `AutorouterCore::DefaultSettingsFor(board)` uses the board's Default net class
@@ -130,8 +134,7 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   validate router output; keep it independent of the grid.
 
 Status (Release, see the `[slow]` test baselines): 100% on Thermal_Camera, ecc83, pic_programmer,
-StickHub; interf_u 108/110; RoyalBlue 47/69; A64 371/411 in ~150 s on an idle machine (~120 s and
-358 nets without the bend cost; timings are noisy under load). All clearance-clean and connected. Tune with `RouteBoard --bend-cost/--via-cost/
+StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~135 s. Timings are noisy under machine load. All clearance-clean and connected. Tune with `RouteBoard --bend-cost/--via-cost/
 --directions/--no-net-classes`.
 Copper zones are ignored (not obstacles, not connections); blind vias and keeping pre-routes are not
 supported yet.

@@ -3,6 +3,7 @@
 #include "core/PcbData.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -11,11 +12,19 @@
 #include <unordered_set>
 
 namespace {
+using Clock = std::chrono::steady_clock;
+double MsSince(Clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
 constexpr float kInitialPresentFactor = 0.5f;
 constexpr float kPresentGrowth = 1.8f;
 constexpr float kHistoryIncrement = 0.4f;
 // A pad whose reachable neighbourhood is smaller than this many cells gets escape stubs.
 constexpr size_t kHemmedInCells = 200;
+// Minimum margin around a strict search's window (mm).
+constexpr double kStrictWindowMarginMm = 5.0;
 // How far beyond the pad edge an escape stub may reach (mm).
 constexpr double kEscapeMaxLength = 2.0;
 } // namespace
@@ -53,6 +62,8 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     }
     m_maxClearance = std::max(m_maxClearance, m_settings.clearance);
 
+    m_stats = RoutingStats{};
+    auto phase = Clock::now();
     std::string error;
     Report("Building routing grid...");
     if (!m_grid.Build(m_board, m_settings, ruleSets, error)) {
@@ -96,7 +107,11 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
         return a.via_diameter * 0.5 + b.via_diameter * 0.5 + clear(a, b);
     });
 
+    m_stats.grid_ms = MsSince(phase);
+    phase = Clock::now();
     PrepareJobs(netCodes);
+    m_stats.prepare_ms = MsSince(phase);
+    phase = Clock::now();
 
     // --- Negotiated passes -------------------------------------------------
     m_presentFactor = kInitialPresentFactor;
@@ -131,6 +146,9 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
         m_presentFactor *= kPresentGrowth;
     }
 
+    m_stats.negotiate_ms = MsSince(phase);
+    phase = Clock::now();
+
     // --- Legalise: reroute remaining conflicts with halos as hard obstacles --
     std::vector<NetJob*> conflicted;
     for (auto& job : m_jobs) {
@@ -145,6 +163,9 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
         }
     }
 
+    m_stats.strict_ms = MsSince(phase);
+    phase = Clock::now();
+
     // --- Emit geometry -----------------------------------------------------
     for (const auto& job : m_jobs) {
         Emit(job, result);
@@ -154,6 +175,9 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
             result.failed_nets.push_back(job.code);
         }
     }
+    m_stats.emit_ms = MsSince(phase);
+    m_stats.probe_rejections = static_cast<long long>(m_search->ProbeRejections());
+    result.stats = m_stats;
     result.success = !Cancelled() && result.nets_routed == result.nets_total;
 
     char summary[160];
@@ -207,6 +231,7 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
             }
             job.terminals.push_back(std::move(terminals));
             job.padCenters.push_back(pad->pos);
+            job.unreachable.push_back(0);
             box.Expand(pad->pos);
         }
         job.span = box.Width() + box.Height();
@@ -347,7 +372,52 @@ void GridRouter::RouteNet(NetJob& job, bool strict)
         }
         if (next == n) break;
 
-        if (!m_search->FindPath(job.code, tree, job.terminals[next], costs, path)) {
+        // In negotiated mode congestion only costs, never blocks, and the tree
+        // always lies in the root pad's region: a pad unreachable once stays so.
+        if (job.unreachable[next]) {
+            ++m_stats.skipped_searches;
+            failed[next] = 1;
+            continue;
+        }
+
+        // Strict (legalising) searches repair local conflicts: confine them to
+        // the target pad and its nearest connected pad, with a generous margin,
+        // instead of flooding the whole board when no legal route exists.
+        costs.windowX0 = costs.windowY0 = 0;
+        costs.windowX1 = costs.windowY1 = std::numeric_limits<int>::max();
+        if (strict) {
+            size_t nearest = root;
+            double nearestDist = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < n; ++i) {
+                const double d = Distance(job.padCenters[i], job.padCenters[next]);
+                if (connected[i] && d < nearestDist) { nearestDist = d; nearest = i; }
+            }
+            BBox window;
+            for (uint32_t t : job.terminals[next]) window.Expand(m_grid.CellCenter(m_grid.XOf(t), m_grid.YOf(t)));
+            for (uint32_t t : job.terminals[nearest]) window.Expand(m_grid.CellCenter(m_grid.XOf(t), m_grid.YOf(t)));
+            window.Inflate(std::max(kStrictWindowMarginMm, 0.5 * std::max(window.Width(), window.Height())));
+            m_grid.NearestCell({window.minX, window.minY}, costs.windowX0, costs.windowY0);
+            m_grid.NearestCell({window.maxX, window.maxY}, costs.windowX1, costs.windowY1);
+        }
+
+        const auto searchStart = Clock::now();
+        const uint64_t expansionsBefore = m_search->Expansions();
+        const bool found = m_search->FindPath(job.code, tree, job.terminals[next], costs, path);
+        const double searchMs = MsSince(searchStart);
+        const long long expansions = static_cast<long long>(m_search->Expansions() - expansionsBefore);
+        ++m_stats.searches;
+        m_stats.search_ms += searchMs;
+        m_stats.expansions += expansions;
+        if (!found) {
+            ++m_stats.failed_searches;
+            m_stats.failed_expansions += expansions;
+            m_stats.failed_search_ms += searchMs;
+            if (strict) {
+                ++m_stats.strict_failed_searches;
+                m_stats.strict_failed_ms += searchMs;
+            } else {
+                job.unreachable[next] = 1;
+            }
             failed[next] = 1;
             continue;
         }
@@ -374,6 +444,12 @@ bool GridRouter::IsViaCell(const std::vector<uint32_t>& path, size_t i) const
 
 void GridRouter::ClaimHalo(NetJob& job)
 {
+    const auto start = Clock::now();
+    struct AddTime {
+        double& total;
+        Clock::time_point start;
+        ~AddTime() { total += MsSince(start); }
+    } addTime{m_stats.halo_ms, start};
     const int nx = m_grid.Width(), ny = m_grid.Height(), nl = m_grid.Layers();
     const int a = job.ruleSet;
 
@@ -435,6 +511,11 @@ void GridRouter::ClaimHalo(NetJob& job)
 
 void GridRouter::RipUp(NetJob& job)
 {
+    struct AddTime {
+        double& total;
+        Clock::time_point start;
+        ~AddTime() { total += MsSince(start); }
+    } addTime{m_stats.halo_ms, Clock::now()};
     for (size_t k = 0; k < job.halo.size(); ++k) {
         for (uint32_t cell : job.halo[k]) {
             if (m_usage[k][cell] > 0) --m_usage[k][cell];

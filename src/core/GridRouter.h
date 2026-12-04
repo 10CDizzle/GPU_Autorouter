@@ -50,6 +50,7 @@ private:
         std::vector<EscapeStub> usedStubs;
         std::vector<std::vector<uint32_t>> terminals; // per pad: cells to connect to
         std::vector<Vec2> padCenters;
+        std::vector<char> unreachable;                // per pad: proven unreachable from the root (fixed obstacles)
         double span = 0.0;                            // half-perimeter of pad bounding box
         std::vector<std::vector<uint32_t>> paths;     // routed connections
         int ruleSet = 0;                              // index into m_grid's rule sets
@@ -76,6 +77,7 @@ private:
 
     PcbData& m_board;
     RoutingSettings m_settings;
+    RoutingStats m_stats;
     RoutingGrid m_grid;
     std::unique_ptr<AStarSearch> m_search;
     std::vector<NetJob> m_jobs;

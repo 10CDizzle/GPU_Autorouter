@@ -5,7 +5,9 @@
 #include "TestBoards.h"
 #include "core/AutorouterCore.h"
 #include "core/BoardCheck.h"
+#include "core/PathSearch.h"
 #include "core/PcbParser.h"
+#include "core/RoutingGrid.h"
 
 #include <algorithm>
 #include <cmath>
@@ -74,6 +76,13 @@ void CheckResult(const PcbData& board, const RoutingResult& result, int netsRequ
     if (result.nets_routed > 0) {
         CHECK(result.total_track_length > 0.0);
     }
+
+    // Statistics are self-consistent.
+    const RoutingStats& st = result.stats;
+    CHECK(st.failed_searches <= st.searches);
+    CHECK(st.strict_failed_searches <= st.failed_searches);
+    CHECK(st.failed_expansions <= st.expansions);
+    CHECK(st.grid_ms + st.prepare_ms + st.negotiate_ms + st.strict_ms + st.emit_ms <= result.time_ms + 1.0);
 
     // Reported totals match the copper actually added.
     double length = 0.0;
@@ -317,6 +326,45 @@ TEST_CASE("Route: preferred directions (optional) keep each layer to its axis", 
     }
 }
 
+TEST_CASE("Search: a walled-in target is rejected by the probe, not a full flood", "[core][routing]")
+{
+    auto board = MakeBoard(SmdPad("S", 30, 15, 1) + SmdPad("T", 10, 15, 1));
+    RoutingSettings settings;
+    const NetRules rules = RulesForNet(*board, settings, 1);
+    RoutingGrid grid;
+    std::string error;
+    REQUIRE(grid.Build(*board, settings, {rules}, error));
+
+    // Congestion ring (1.5-2 mm from T's centre) on both layers.
+    std::vector<uint16_t> usage(grid.CellCount(), 0), viaUsage(grid.PlanarCount(), 0);
+    std::vector<float> history(grid.CellCount(), 0.0f);
+    for (int y = 0; y < grid.Height(); ++y) {
+        for (int x = 0; x < grid.Width(); ++x) {
+            const double d = Distance(grid.CellCenter(x, y), {10, 15});
+            if (d < 1.5 || d > 2.0) continue;
+            for (int l = 0; l < grid.Layers(); ++l) usage[grid.Index(x, y, l)] = 1;
+        }
+    }
+    const std::vector<uint32_t> sources = grid.TerminalCells(board->GetPads()[0]);
+    const std::vector<uint32_t> targets = grid.TerminalCells(board->GetPads()[1]);
+    SearchCosts costs;
+    costs.usage = usage.data();
+    costs.viaUsage = viaUsage.data();
+    costs.history = history.data();
+
+    AStarSearch search(grid, settings);
+    std::vector<uint32_t> path;
+    costs.strict = true;
+    CHECK_FALSE(search.FindPath(1, sources, targets, costs, path));
+    CHECK(search.ProbeRejections() == 1);
+    CHECK(search.Expansions() == 0);
+
+    // Negotiated mode may cross the ring, at a price.
+    costs.strict = false;
+    CHECK(search.FindPath(1, sources, targets, costs, path));
+    CHECK(path.size() > 1);
+}
+
 TEST_CASE("Route: existing routing of the routed nets is replaced", "[core][routing]")
 {
     AutorouterCore core;
@@ -426,9 +474,9 @@ TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
             // Baseline: nets routed when this test was last updated. Raise these
             // as the router improves; a drop means a regression.
             static const std::map<std::string, int> kBaseline = {
-                {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 371}, {"ecc83-pp", 9},
-                {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 108},
-                {"RoyalBlue54L-Feather", 47}, {"unroutable", 2},       {"no_nets", 0},
+                {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 391}, {"ecc83-pp", 9},
+                {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 110},
+                {"RoyalBlue54L-Feather", 48}, {"unroutable", 2},       {"no_nets", 0},
                 {"empty_board", 0},
             };
             const std::string stem = std::filesystem::u8path(path).stem().u8string();

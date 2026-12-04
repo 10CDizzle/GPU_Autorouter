@@ -130,6 +130,19 @@ int main(int argc, char** argv)
               << "Check:   " << violations << " clearance violations, " << padEntry << " pad-entry exceptions, "
               << disconnected << " routed nets not connected\n";
 
+    const RoutingStats& st = result.stats;
+    std::cout << "Phases:  " << Fmt("grid %.0f ms, prepare %.0f ms, negotiate %.0f ms, ", st.grid_ms, st.prepare_ms, st.negotiate_ms)
+              << Fmt("strict %.0f ms, emit %.0f ms", st.strict_ms, st.emit_ms) << "\n"
+              << "Search:  " << st.searches << " searches (" << st.failed_searches << " failed, "
+              << st.strict_failed_searches << Fmt(" of them strict in %.0f ms; ", st.strict_failed_ms)
+              << st.skipped_searches << " skipped as known unreachable, " << st.probe_rejections
+              << " settled by the enclosure probe), "
+              << Fmt("%.0f ms in search (%.0f ms in failed ones), %.0f ms keep-out bookkeeping", st.search_ms,
+                     st.failed_search_ms, st.halo_ms)
+              << "\n"
+              << "Nodes:   " << st.expansions << " expansions (" << st.failed_expansions << " in failed searches)"
+              << Fmt(", %.1f M/s", st.search_ms > 0 ? st.expansions / st.search_ms / 1000.0 : 0.0) << "\n";
+
     SvgOptions after;
     after.title = name + " - autorouted";
     after.subtitle = {std::to_string(result.nets_routed) + " of " + std::to_string(nets.size()) + " nets routed" +

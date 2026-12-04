@@ -22,7 +22,7 @@ struct NetRules {
 
 struct RoutingSettings {
     /** Rip-up-and-reroute iterations of the negotiated-congestion loop. */
-    int routing_passes = 10;
+    int routing_passes = 15;
 
     double grid_pitch = 0.1;
 
@@ -70,6 +70,26 @@ struct RoutingSettings {
     std::function<bool()> cancel_requested;
 };
 
+/** Where routing time and effort went (diagnostics for tuning and profiling). */
+struct RoutingStats {
+    double grid_ms = 0.0;        // building and rasterising the grid
+    double prepare_ms = 0.0;     // terminals, escapes, ordering
+    double negotiate_ms = 0.0;   // negotiated passes (searches + keep-out bookkeeping)
+    double strict_ms = 0.0;      // final strict pass
+    double emit_ms = 0.0;        // writing tracks and vias
+    double search_ms = 0.0;      // inside PathSearch::FindPath (all passes)
+    double halo_ms = 0.0;        // claiming and releasing keep-outs
+    long long searches = 0;
+    long long failed_searches = 0;
+    long long expansions = 0;        // node expansions in all searches
+    long long failed_expansions = 0; // ...of which in searches that found no path
+    double failed_search_ms = 0.0;
+    long long strict_failed_searches = 0; // failed searches in the final strict pass
+    double strict_failed_ms = 0.0;
+    long long skipped_searches = 0;       // known-unreachable pads not searched again
+    long long probe_rejections = 0;       // strict searches settled by the enclosure probe
+};
+
 struct RoutingResult {
     bool success = false;            // every requested net fully connected
     std::string message;             // human-readable summary or error
@@ -80,6 +100,7 @@ struct RoutingResult {
     int via_count = 0;               // new vias
     int passes_used = 0;
     std::vector<int> failed_nets;    // net codes that could not be completed
+    RoutingStats stats;
 };
 
 /** Rules for a net: its net class's (if enabled and not Default), else the settings'. */

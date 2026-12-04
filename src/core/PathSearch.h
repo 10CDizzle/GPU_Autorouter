@@ -8,6 +8,7 @@
 #include "core/RoutingGrid.h"
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,9 @@ struct SearchCosts {
     float presentFactor = 0.5f;      // weight of current congestion
     bool strict = false;             // if true, covered cells are impassable
     int ruleSet = 0;                 // which of the grid's rule sets the net is routed with
+    // Search window in cells (inclusive); the default covers the whole grid.
+    int windowX0 = 0, windowY0 = 0;
+    int windowX1 = std::numeric_limits<int>::max(), windowY1 = std::numeric_limits<int>::max();
 };
 
 class PathSearch {
@@ -55,8 +59,18 @@ public:
     /** Total node expansions since construction (for diagnostics). */
     uint64_t Expansions() const { return m_expansions; }
 
+    /** Strict searches rejected by the enclosure probe without a full search. */
+    uint64_t ProbeRejections() const { return m_probeRejections; }
+
 private:
     void NextGeneration();
+    /**
+     * Strict mode only: a bounded flood from `start` through cells the net may
+     * use. Returns true if it proved `goal` unreachable (start is walled in);
+     * false if it touched the goal or ran out of its cell budget.
+     */
+    bool RegionEnclosed(int net, const std::vector<uint32_t>& start, const std::vector<uint32_t>& goal,
+                        const SearchCosts& costs);
 
     const RoutingGrid& m_grid;
     float m_viaCost;
@@ -66,12 +80,13 @@ private:
     // Search scratch space, reset lazily with generation stamps.
     std::vector<float> m_g;
     std::vector<uint32_t> m_parent;
-    std::vector<uint32_t> m_openStamp;
-    std::vector<uint32_t> m_closedStamp;
-    std::vector<uint32_t> m_targetStamp;
+    std::vector<uint32_t> m_state;     // (generation << 1) | closed
+    std::vector<uint32_t> m_goalStamp; // generation in which the cell is a goal
     uint32_t m_generation = 0;
     std::vector<std::pair<float, uint32_t>> m_heap;
     uint64_t m_expansions = 0;
+    uint64_t m_probeRejections = 0;
+    std::vector<uint32_t> m_probeQueue;
 };
 
 #endif // CORE_PATH_SEARCH_H
