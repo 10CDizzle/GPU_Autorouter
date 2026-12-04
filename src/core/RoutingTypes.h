@@ -98,6 +98,16 @@ struct RoutingSettings {
     int cluster_min_groups = 0;
     bool validate_batches = false;
 
+    /**
+     * Target bounds (mm; 0 = off). Before a negotiated search, a small
+     * backward search inside a box this far around the target pad finds the
+     * cheapest way in from the box's edge; the search's estimate uses it, so
+     * it no longer floods the board to prove that no detour avoids
+     * congestion walling the pad in. Exact: the same cheapest paths. Only
+     * pads whose last search was large get one.
+     */
+    double target_bound_mm = 2.0;
+
     /** Copper layers the router may use (bit i = layer i). */
     LayerMask allowed_layers = ~LayerMask(0);
 
@@ -124,6 +134,7 @@ struct RoutingStats {
     double emit_ms = 0.0;        // writing tracks and vias
     double search_ms = 0.0;      // inside PathSearch::FindPath (all passes)
     double halo_ms = 0.0;        // claiming and releasing keep-outs
+    double bound_ms = 0.0;       // target bounds for the search heuristic (TargetBound)
     long long searches = 0;
     long long search_batches = 0; // PathSearch::FindPaths calls (searches / batches = average batch)
     long long net_batches = 0;      // batches of nets routed together (nets routed / batches = average batch)

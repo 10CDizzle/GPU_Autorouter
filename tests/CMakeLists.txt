@@ -11,6 +11,7 @@ add_executable(AutorouterTests
     BoardCheckTests.cpp
     JsonTests.cpp
     CudaSearchTests.cpp
+    SearchBoundTests.cpp
     PourTests.cpp
     WriterTests.cpp
 )

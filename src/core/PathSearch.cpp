@@ -177,11 +177,29 @@ bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const 
         tx0 = std::min(tx0, x); tx1 = std::max(tx1, x);
         ty0 = std::min(ty0, y); ty1 = std::max(ty1, y);
     }
-    auto heuristic = [&](int x, int y) {
-        const int dx = std::max({0, tx0 - x, x - tx1});
-        const int dy = std::max({0, ty0 - y, y - ty1});
+    const float weight = pitch * std::max(1.0f, costs.heuristicWeight);
+    // Octile distance to the targets; outside a target bound's box, at least
+    // the distance to the box plus the cost from its edge (TargetBound).
+    const bool bounded = costs.boundX1 >= costs.boundX0 && costs.boundDist != nullptr;
+    const size_t boundW = static_cast<size_t>(costs.boundX1 - costs.boundX0 + 1);
+    const size_t boundH = static_cast<size_t>(costs.boundY1 - costs.boundY0 + 1);
+    auto octile = [](int dx, int dy) {
         const int lo = std::min(dx, dy), hi = std::max(dx, dy);
-        return pitch * (static_cast<float>(hi - lo) + kSqrt2 * static_cast<float>(lo));
+        return static_cast<float>(hi - lo) + kSqrt2 * static_cast<float>(lo);
+    };
+    auto heuristic = [&](int x, int y, int l) {
+        float h = weight * octile(std::max({0, tx0 - x, x - tx1}), std::max({0, ty0 - y, y - ty1}));
+        if (bounded) {
+            const int dx = std::max({0, costs.boundX0 - x, x - costs.boundX1});
+            const int dy = std::max({0, costs.boundY0 - y, y - costs.boundY1});
+            if (dx > 0 || dy > 0) {
+                h = std::max(h, pitch * octile(dx, dy) + costs.boundCost);
+            } else {
+                h = std::max(h, costs.boundDist[(static_cast<size_t>(l) * boundH + (y - costs.boundY0)) * boundW +
+                                                (x - costs.boundX0)]);
+            }
+        }
+        return h;
     };
 
     // Raw views of the arrays touched per neighbour.
@@ -199,12 +217,14 @@ bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const 
         m_heap.emplace_back(f, idx);
         std::push_heap(m_heap.begin(), m_heap.end(), std::greater<>());
     };
-    auto relax = [&](uint32_t from, uint32_t to, float g, int x, int y) {
+    auto relax = [&](uint32_t from, uint32_t to, float g, int x, int y, int l) {
         if (state[to] == open && g >= gScore[to]) return;
+        const float h = heuristic(x, y, l);
+        if (h >= kUnreachableCost) return; // walled in by fixed obstacles: cannot reach the targets
         state[to] = open;
         gScore[to] = g;
         parent[to] = from;
-        push(g + heuristic(x, y), to);
+        push(g + h, to);
     };
 
     const int wx0 = std::max(0, costs.windowX0), wy0 = std::max(0, costs.windowY0);
@@ -216,7 +236,7 @@ bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const 
         state[s] = open;
         gScore[s] = 0.0f;
         parent[s] = kNoParent;
-        push(heuristic(m_grid.XOf(s), m_grid.YOf(s)), s);
+        push(heuristic(m_grid.XOf(s), m_grid.YOf(s), m_grid.LayerOf(s)), s);
     }
 
     const int nx = m_grid.Width(), ny = m_grid.Height(), nl = m_grid.Layers();
@@ -265,7 +285,7 @@ bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const 
                 const int turn = std::abs(incoming - i);
                 cost += m_bendCost * static_cast<float>(std::min(turn, 8 - turn));
             }
-            relax(idx, n, g + cost, x2, y2);
+            relax(idx, n, g + cost, x2, y2, l);
         }
 
         // Through via to every other allowed layer.
@@ -279,11 +299,89 @@ bool AStarSearch::FindPath(int net, const std::vector<uint32_t>& sources, const 
                 if (state[n] == closed) continue;
                 const int32_t o = owner[n];
                 if (o != 0 && o != net && padNet[n] != net) continue;
-                relax(idx, n, g + cost, x, y);
+                relax(idx, n, g + cost, x, y, l2);
             }
         }
     }
     return false;
+}
+
+void TargetBound(const RoutingGrid& grid, int net, const std::vector<uint32_t>& targets, int marginCells,
+                 float viaCost, SearchCosts& costs, std::vector<float>& boxDist)
+{
+    costs.boundX1 = costs.boundX0 - 1; // off unless a bound is found
+    costs.boundDist = nullptr;
+    if (targets.empty() || costs.strict) return;
+    const int nx = grid.Width(), ny = grid.Height(), nl = grid.Layers();
+    int x0 = nx, y0 = ny, x1 = -1, y1 = -1;
+    for (uint32_t t : targets) {
+        x0 = std::min(x0, grid.XOf(t)); x1 = std::max(x1, grid.XOf(t));
+        y0 = std::min(y0, grid.YOf(t)); y1 = std::max(y1, grid.YOf(t));
+    }
+    x0 = std::max(0, x0 - marginCells); y0 = std::max(0, y0 - marginCells);
+    x1 = std::min(nx - 1, x1 + marginCells); y1 = std::min(ny - 1, y1 + marginCells);
+    // Only sides with cells beyond them are entries.
+    const bool left = x0 > 0, right = x1 < nx - 1, top = y0 > 0, bottom = y1 < ny - 1;
+    if (!left && !right && !top && !bottom) return;
+    const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    constexpr size_t kMaxCells = 200000;
+    if (static_cast<size_t>(w) * static_cast<size_t>(h) * nl > kMaxCells) return;
+
+    const int rs = costs.ruleSet;
+    const int32_t* owner = grid.TrackOwner(rs).data();
+    const int32_t* padNet = grid.PadNet().data();
+    const float pitch = static_cast<float>(grid.Pitch());
+    auto passable = [&](uint32_t c) { return owner[c] == 0 || owner[c] == net || padNet[c] == net; };
+    auto local = [&](int x, int y, int l) { return (static_cast<size_t>(l) * h + (y - y0)) * w + (x - x0); };
+    boxDist.assign(static_cast<size_t>(w) * h * nl, std::numeric_limits<float>::infinity());
+
+    // Backward Dijkstra: boxDist = cheapest cost to a target moving inside the
+    // box. A forward move into cell n costs what entering n costs. It stops at
+    // the first cell on an entry side: every cell left unsettled costs at least that.
+    struct Item { float d; int x, y, l; };
+    auto later = [](const Item& a, const Item& b) { return a.d > b.d; };
+    std::vector<Item> heap;
+    auto push = [&](float d, int x, int y, int l) {
+        float& slot = boxDist[local(x, y, l)];
+        if (slot <= d) return;
+        slot = d;
+        heap.push_back({d, x, y, l});
+        std::push_heap(heap.begin(), heap.end(), later);
+    };
+    for (uint32_t t : targets) push(0.0f, grid.XOf(t), grid.YOf(t), grid.LayerOf(t));
+    float bound = kUnreachableCost; // no entry reaches the targets: unreachable from outside
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), later);
+        const Item it = heap.back();
+        heap.pop_back();
+        if (it.d > boxDist[local(it.x, it.y, it.l)]) continue;
+        if ((left && it.x == x0) || (right && it.x == x1) || (top && it.y == y0) || (bottom && it.y == y1)) {
+            bound = it.d;
+            break;
+        }
+        const uint32_t n = grid.Index(it.x, it.y, it.l);
+        // Entering n from a neighbour in the layer.
+        const float enter = pitch * (1.0f + costs.history[n]) * (1.0f + costs.presentFactor * costs.usage[n]);
+        for (const Step& s : kSteps) {
+            const int xs = it.x - s.dx, ys = it.y - s.dy;
+            if (xs < x0 || ys < y0 || xs > x1 || ys > y1) continue;
+            if (passable(grid.Index(xs, ys, it.l))) push(it.d + enter * s.length, xs, ys, it.l);
+        }
+        // A through via at (x, y) into n's layer.
+        if (nl > 1 && grid.ViaAllowed(rs, net, it.x, it.y)) {
+            const float via = viaCost * (1.0f + costs.presentFactor * costs.viaUsage[grid.PlanarIndex(it.x, it.y)]);
+            for (int l2 = 0; l2 < nl; ++l2) {
+                if (l2 == it.l || !grid.IsLayerAllowed(l2)) continue;
+                if (passable(grid.Index(it.x, it.y, l2))) push(it.d + via, it.x, it.y, l2);
+            }
+        }
+    }
+    // Settled cells keep their cost (below the bound); the rest cost at least the bound.
+    for (float& d : boxDist) d = std::min(d, bound);
+    costs.boundX0 = x0; costs.boundY0 = y0;
+    costs.boundX1 = x1; costs.boundY1 = y1;
+    costs.boundCost = bound;
+    costs.boundDist = boxDist.data();
 }
 
 std::unique_ptr<PathSearch> CreatePathSearch(const RoutingGrid& grid, const RoutingSettings& settings, std::string* note)

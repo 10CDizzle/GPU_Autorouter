@@ -59,6 +59,7 @@ private:
         std::vector<std::vector<uint32_t>> padTerminals; // per pad: its cells (incl. escape cells)
         std::vector<Vec2> padPositions;               // per pad
         std::vector<char> unreachable;                // per group: proven unreachable from the root (fixed obstacles)
+        std::vector<uint32_t> lastExpansions;         // per group: expansions of its last search (target bounds)
         double span = 0.0;                            // half-perimeter of pad bounding box
         BBox terminalBox;                             // bounding box of all terminal cell centres
         std::vector<std::vector<uint32_t>> paths;     // routed connections
@@ -74,6 +75,7 @@ private:
         std::vector<uint32_t> footprint;
         bool footprintStale = true;
         bool solo = false; // route alone next: it was first in a batch and still sent back
+        int windowGrowth = 0; // negotiated windows are 2^windowGrowth times wider (a path reached the edge)
     };
     /** A net's routing before a batch rips it up, to restore if the batch sends it back. */
     struct SavedRoute {
@@ -95,6 +97,8 @@ private:
         NetJob* job = nullptr;
         bool strict = false;
         std::vector<char> connected, failed;
+        std::vector<char> unwindowed;          // negotiated: a windowed search for this pad failed, search everywhere
+        bool windowGrown = false;              // job.windowGrowth already raised in this route
         std::vector<uint32_t> tree;            // cells of everything connected so far
         size_t root = 0;                       // first pad
         SearchCosts costs;                     // the net's costs (no window)
@@ -222,6 +226,14 @@ private:
     std::vector<std::vector<uint16_t>> m_viaUsage;
     std::vector<float> m_history;
     float m_presentFactor = 0.5f;
+    // Diagnostics (AUTOROUTER_PASS_STATS=1): per decade of search size, searches
+    // and expansions (found / failed), and the critical path, for the current pass.
+    struct SizeBucket { long long found = 0, failed = 0, foundExp = 0, failedExp = 0, critical = 0; };
+    std::array<SizeBucket, 8> m_passBuckets{};
+    // Per request of a step: its target bound's box map (TargetBound).
+    std::vector<std::vector<float>> m_boundMaps;
+    void ReportPassStats(const std::string& label);
+    void LogSearch(const SearchRequest& request) const;
 
     std::vector<uint32_t> m_haloStamp;   // 3D dedupe while claiming
     std::vector<uint32_t> m_planarStamp; // 2D dedupe while claiming

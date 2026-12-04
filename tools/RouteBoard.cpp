@@ -2,7 +2,7 @@
 //
 //   RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]
 //              [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions] [--no-net-classes]
-//              [--gpu|--cpu] [--pours|--no-pours] [--save-board]
+//              [--gpu|--cpu] [--pours|--no-pours] [--target-bound MM] [--save-board]
 //
 // Prints a summary of the board, routes every routable net with the board's
 // own design rules, checks the result (clearance + connectivity) and writes
@@ -29,7 +29,8 @@ int Usage()
 {
     std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n"
                  "                  [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions]\n"
-                 "                  [--no-net-classes] [--gpu|--cpu] [--pours|--no-pours] [--save-board]\n";
+                 "                  [--no-net-classes] [--gpu|--cpu] [--pours|--no-pours] [--target-bound MM]\n"
+                 "                  [--save-board]\n";
     return 2;
 }
 
@@ -49,7 +50,7 @@ int main(int argc, char** argv)
     int passes = -1;
     double pitch = -1.0;
     bool route = true;
-    double viaCost = -1, bendCost = -1, wrongWay = -1;
+    double viaCost = -1, bendCost = -1, wrongWay = -1, targetBound = -1;
     int directions = -1; // -1: keep the default, 0: off, 1: on
     bool netClasses = true;
     bool saveBoard = false;
@@ -72,6 +73,7 @@ int main(int argc, char** argv)
         else if (arg == "--no-pours") poursOption = 0;
         else if (arg == "--pours") poursOption = 1;
         else if (arg == "--save-board") saveBoard = true;
+        else if (arg == "--target-bound" && i + 1 < argc) targetBound = std::atof(argv[++i]);
         else return Usage();
     }
 
@@ -124,6 +126,7 @@ int main(int argc, char** argv)
     settings.use_net_classes = netClasses;
     settings.search_backend = backend;
     if (poursOption >= 0) settings.use_copper_pours = poursOption == 1;
+    if (targetBound >= 0) settings.target_bound_mm = targetBound;
     settings.progress_callback = [](const std::string& msg) { std::cout << "  " << msg << "\n"; };
     const bool onGpu = backend != SearchBackend::Cpu && haveGpu;
     std::cout << "Routing: " << nets.size() << " nets, grid " << Fmt("%.3f", settings.grid_pitch) << " mm, "
@@ -136,6 +139,11 @@ int main(int argc, char** argv)
     auto clearanceOf = [&](int net) { return RulesForNet(board, settings, net).clearance; };
     for (const auto& v : CheckRoutedClearances(board, clearanceOf)) {
         (v.atPadEntry ? padEntry : violations)++;
+        if (!v.atPadEntry) {
+            std::cout << "Violation: " << v.description << Fmt(" at (%.3f, %.3f), gap %.4f < %.4f mm", v.location.x,
+                                                                v.location.y, v.gap, v.required)
+                      << "\n";
+        }
     }
     // Pours connect through what a refill would leave of them (checked independently).
     std::unique_ptr<PourRefill> pours;
@@ -178,6 +186,7 @@ int main(int argc, char** argv)
               << " settled by the enclosure probe), "
               << Fmt("%.0f ms in search (%.0f ms in failed ones), %.0f ms keep-out bookkeeping", st.search_ms,
                      st.failed_search_ms, st.halo_ms)
+              << (st.bound_ms > 0 ? Fmt(", %.0f ms target bounds", st.bound_ms) : std::string())
               << "\n"
               << "Batches: " << st.nets_routed << " nets routed in " << st.net_batches << " batches"
               << Fmt(" (%.2f per batch), ", st.net_batches ? double(st.nets_routed) / st.net_batches : 0.0)

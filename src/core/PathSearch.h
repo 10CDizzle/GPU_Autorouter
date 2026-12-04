@@ -14,18 +14,43 @@
 #include <utility>
 #include <vector>
 
+/** A heuristic at least this large means the cell cannot reach the targets at all. */
+constexpr float kUnreachableCost = 1e30f;
+
 /** Per-cell congestion state shared by all searches of one routing run. */
 struct SearchCosts {
     const uint16_t* usage = nullptr;    // per cell: nets whose track keep-out covers it
     const uint16_t* viaUsage = nullptr; // per planar (x, y): nets that forbid a via centred there
     const float* history = nullptr;     // accumulated congestion history
     float presentFactor = 0.5f;      // weight of current congestion
+    float heuristicWeight = 1.0f;    // > 1: weighted A*, paths at most this factor costlier than the cheapest
     bool strict = false;             // if true, covered cells are impassable
     int ruleSet = 0;                 // which of the grid's rule sets the net is routed with
     // Search window in cells (inclusive); the default covers the whole grid.
     int windowX0 = 0, windowY0 = 0;
     int windowX1 = std::numeric_limits<int>::max(), windowY1 = std::numeric_limits<int>::max();
+    // Lower bound near the targets (TargetBound), off when boundX1 < boundX0.
+    // Box in cells (inclusive, all layers). Outside it, the heuristic is at
+    // least the octile distance to the box plus `boundCost` (the cheapest way
+    // in from its edge); inside, at least boundDist[(l * h + y - boundY0) * w + x - boundX0]
+    // (w, h: the box's size), the cheapest cost to the targets capped at boundCost.
+    // Both are lower bounds and together consistent, so A* stays exact.
+    int boundX0 = 0, boundY0 = 0, boundX1 = -1, boundY1 = -1;
+    float boundCost = 0.0f;
+    const float* boundDist = nullptr;
 };
+
+/**
+ * Sets costs.bound*: a backward Dijkstra from `targets` inside their box grown
+ * by `marginCells` (ignoring bend costs, so it is a lower bound) finds the
+ * cheapest cost from the box's edge to them, and every box cell's cost to
+ * them up to that. Large when congestion walls the targets in: a search can
+ * then prune everything far away instead of flooding the board to prove no
+ * cheaper detour exists. Exact: never cuts off the cheapest path.
+ * `boxDist` receives the box's costs (costs.boundDist points into it).
+ */
+void TargetBound(const RoutingGrid& grid, int net, const std::vector<uint32_t>& targets, int marginCells,
+                 float viaCost, SearchCosts& costs, std::vector<float>& boxDist);
 
 /** One search of a batch (see PathSearch::FindPaths). */
 struct SearchRequest {

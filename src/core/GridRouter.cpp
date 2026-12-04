@@ -57,6 +57,24 @@ constexpr size_t kMaxPadsPerStep = 8;
 // StickHub routed 44 instead of 45 in most runs.
 constexpr double kSpeculativeReach = 0.0;
 constexpr double kSpeculativeSlack = 1.15;
+// Target bounds (RoutingSettings::target_bound_mm) only for pads whose last
+// search expanded this many cells (AUTOROUTER_BOUND_MIN_EXP): a bound costs
+// about its box's cells, and late passes search the same pads again. Bounding
+// every search cost A64 5.8 s on the CPU for 8% fewer expansions.
+constexpr uint32_t kBoundMinExpansions = 5000;
+// Search-cost experiments, all off; measured on A64, RoyalBlue and interf_u
+// (GPU 3 runs and CPU 5 bend costs each), against late passes whose searches
+// flood the board because crossing congestion costs more than any detour:
+// - AUTOROUTER_WINDOW_MM=m: negotiated searches confined to a window around the
+//   target and its nearest connected pad (margin max(m, half its size)), grown
+//   2x for a net whose path reached the edge (AUTOROUTER_WINDOW_GROW_CONFLICT=1:
+//   also while it is in conflict). ~40% faster, but A64 routed ~8 nets fewer
+//   and interf_u ~5: some floods find the detours negotiation needs.
+// - AUTOROUTER_PRESENT_CAP=f: cap the present-congestion factor (it grows to
+//   ~1900). 100 kept A64's completion and cut 12% of its critical path, but
+//   did nothing for interf_u or RoyalBlue; 30 lost nets.
+// - AUTOROUTER_HEURISTIC_WEIGHT=w: weighted A*. Little gain (the floods are
+//   not long straight searches) and more copper.
 } // namespace
 
 GridRouter::GridRouter(PcbData& board, const RoutingSettings& settings)
@@ -208,12 +226,22 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
             }
             toRoute.push_back(&job);
             for (uint32_t cell : conflicts) m_history[cell] += kHistoryIncrement;
+            static const bool growOnConflict = [] {
+                const char* env = std::getenv("AUTOROUTER_WINDOW_GROW_CONFLICT");
+                return env && std::atoi(env) != 0;
+            }();
+            if (growOnConflict) ++job.windowGrowth;
         }
         m_search->HistoryChanged();
         Report("Pass " + std::to_string(pass + 1) + ": " + std::to_string(toRoute.size() - splitPours) +
                " nets in conflict" +
                (splitPours ? ", " + std::to_string(splitPours) + " pour nets split" : std::string()));
-        m_presentFactor *= kPresentGrowth;
+        ReportPassStats("pass " + std::to_string(pass + 1));
+        static const float presentCap = [] {
+            const char* env = std::getenv("AUTOROUTER_PRESENT_CAP");
+            return env ? static_cast<float>(std::atof(env)) : std::numeric_limits<float>::infinity();
+        }();
+        m_presentFactor = std::min(m_presentFactor * kPresentGrowth, presentCap);
     }
 
     m_stats.negotiate_ms = MsSince(phase);
@@ -241,6 +269,7 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     }
 
     if (m_settings.use_copper_pours && !Cancelled()) RepairPours();
+    ReportPassStats("strict");
 
     m_stats.strict_ms = MsSince(phase);
     phase = Clock::now();
@@ -265,6 +294,79 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
                   result.passes_used, result.passes_used == 1 ? "" : "es", Cancelled() ? " (cancelled)" : "");
     result.message = summary;
     return result;
+}
+
+void GridRouter::ReportPassStats(const std::string& label)
+{
+    static const bool enabled = [] {
+        const char* env = std::getenv("AUTOROUTER_PASS_STATS");
+        return env && std::atoi(env) != 0;
+    }();
+    if (enabled) {
+        // Per decade of search size: searches found/failed, expansions (M) found/failed, critical path (M).
+        char head[64];
+        std::snprintf(head, sizeof(head), "] pf %.1f |", m_presentFactor);
+        std::string line = "  [" + label + head;
+        long long uptoExp = 0;
+        for (size_t b = 0; b < m_passBuckets.size(); ++b) {
+            const SizeBucket& s = m_passBuckets[b];
+            if (s.found + s.failed == 0) continue;
+            char text[160];
+            std::snprintf(text, sizeof(text), " <1e%zu: %lld/%lld %.1f/%.1fM c%.1fM |", b + 1, s.found, s.failed,
+                          s.foundExp / 1e6, s.failedExp / 1e6, s.critical / 1e6);
+            line += text;
+            uptoExp += s.foundExp + s.failedExp;
+        }
+        char tail[48];
+        std::snprintf(tail, sizeof(tail), " total %.1fM", uptoExp / 1e6);
+        line += tail;
+        Report(line);
+    }
+    m_passBuckets = {};
+}
+
+void GridRouter::LogSearch(const SearchRequest& r) const
+{
+    // Diagnostics (AUTOROUTER_LOG_SEARCHES=N): one line per search of N+ expansions.
+    auto boxOf = [&](const std::vector<uint32_t>& cells, int& x0, int& y0, int& x1, int& y1) {
+        x0 = y0 = std::numeric_limits<int>::max();
+        x1 = y1 = -1;
+        for (uint32_t c : cells) {
+            x0 = std::min(x0, m_grid.XOf(c)); x1 = std::max(x1, m_grid.XOf(c));
+            y0 = std::min(y0, m_grid.YOf(c)); y1 = std::max(y1, m_grid.YOf(c));
+        }
+    };
+    int sx0, sy0, sx1, sy1, tx0, ty0, tx1, ty1, px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+    boxOf(*r.sources, sx0, sy0, sx1, sy1);
+    boxOf(*r.targets, tx0, ty0, tx1, ty1);
+    if (r.found) boxOf(r.path, px0, py0, px1, py1);
+    // How far the path leaves the box of its two ends (cells), and the gap between them.
+    const int ex0 = std::min(sx0, tx0), ex1 = std::max(sx1, tx1);
+    const int ey0 = std::min(sy0, ty0), ey1 = std::max(sy1, ty1);
+    const int stray = r.found ? std::max({ex0 - px0, px1 - ex1, ey0 - py0, py1 - ey1, 0}) : -1;
+    const int gapX = std::max({0, tx0 - sx1, sx0 - tx1}), gapY = std::max({0, ty0 - sy1, sy0 - ty1});
+    // Cost of the path found (as the search counts it, without bends).
+    double pathCost = 0.0;
+    for (size_t i = 1; i < r.path.size(); ++i) {
+        const uint32_t a = r.path[i - 1], b = r.path[i];
+        if (m_grid.LayerOf(a) != m_grid.LayerOf(b)) {
+            pathCost += m_settings.via_cost *
+                        (1.0 + r.costs.presentFactor * r.costs.viaUsage[m_grid.PlanarIndex(m_grid.XOf(a), m_grid.YOf(a))]);
+        } else {
+            const bool diag = m_grid.XOf(a) != m_grid.XOf(b) && m_grid.YOf(a) != m_grid.YOf(b);
+            pathCost += m_grid.Pitch() * (diag ? std::sqrt(2.0) : 1.0) * (1.0 + r.costs.history[b]) *
+                        (1.0 + r.costs.presentFactor * r.costs.usage[b]);
+        }
+    }
+    const bool hasBound = r.costs.boundX1 >= r.costs.boundX0;
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "big search %s: %llu exp, %s, pf %.0f, %zu sources box %dx%d, gap %dx%d, path %zu cells, "
+                  "stray %d, cost %.1f, bound %s%.1f",
+                  m_board.GetNetName(r.net).c_str(), static_cast<unsigned long long>(r.expansions),
+                  r.found ? "found" : "FAILED", r.costs.presentFactor, r.sources->size(), sx1 - sx0, sy1 - sy0, gapX,
+                  gapY, r.path.size(), stray, pathCost, hasBound ? "" : "none ", hasBound ? r.costs.boundCost : 0.0f);
+    Report(line);
 }
 
 void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
@@ -815,10 +917,17 @@ bool GridRouter::BeginNet(NetSearch& state, NetJob& job, bool strict, size_t slo
     costs.history = m_history.data();
     costs.presentFactor = m_presentFactor;
     costs.strict = strict;
+    static const float heuristicWeight = [] {
+        const char* env = std::getenv("AUTOROUTER_HEURISTIC_WEIGHT");
+        return env ? std::max(1.0f, static_cast<float>(std::atof(env))) : 1.0f;
+    }();
+    costs.heuristicWeight = heuristicWeight;
 
     // Pads with no usable cell (e.g. only on disabled layers) can never connect.
     state.connected.assign(n, 0);
     state.failed.assign(n, 0);
+    state.unwindowed.assign(n, 0);
+    state.windowGrown = false;
     for (size_t i = 0; i < n; ++i) state.failed[i] = job.terminals[i].empty() ? 1 : 0;
     state.root = std::find(state.failed.begin(), state.failed.end(), 0) - state.failed.begin();
     if (job.hasPours) {
@@ -985,7 +1094,17 @@ int GridRouter::FindUnit(NetSearch& state, int c) const
 SearchCosts GridRouter::TargetCosts(const NetSearch& state, size_t next, const std::vector<size_t>& from) const
 {
     SearchCosts costs = state.costs;
-    if (!state.strict) return costs;
+    static const double negotiatedMargin = [] {
+        const char* env = std::getenv("AUTOROUTER_WINDOW_MM"); // negotiated window margin; negative = no window
+        return env ? std::atof(env) : -1.0;
+    }();
+    double margin = kStrictWindowMarginMm;
+    if (!state.strict) {
+        if (negotiatedMargin < 0.0 || state.phase != NetSearch::Phase::Tree || state.unwindowed[next] || from.empty()) {
+            return costs;
+        }
+        margin = negotiatedMargin;
+    }
     // Strict (legalising) searches repair local conflicts: confine them to
     // the target pad and its nearest connected pad, with a generous margin,
     // instead of flooding the whole board when no legal route exists.
@@ -1002,7 +1121,9 @@ SearchCosts GridRouter::TargetCosts(const NetSearch& state, size_t next, const s
     BBox window;
     for (uint32_t t : job.terminals[next]) window.Expand(m_grid.CellCenter(m_grid.XOf(t), m_grid.YOf(t)));
     for (uint32_t t : job.terminals[nearest]) window.Expand(m_grid.CellCenter(m_grid.XOf(t), m_grid.YOf(t)));
-    window.Inflate(std::max(kStrictWindowMarginMm, 0.5 * std::max(window.Width(), window.Height())));
+    double inflate = std::max(margin, 0.5 * std::max(window.Width(), window.Height()));
+    if (!state.strict) inflate *= static_cast<double>(1 << std::min(job.windowGrowth, 16));
+    window.Inflate(inflate);
     m_grid.NearestCell({window.minX, window.minY}, costs.windowX0, costs.windowY0);
     m_grid.NearestCell({window.maxX, window.maxY}, costs.windowX1, costs.windowY1);
     return costs;
@@ -1159,10 +1280,8 @@ bool GridRouter::NextTargets(NetSearch& state, size_t width)
     }
     std::sort(candidates.begin(), candidates.end());
     std::vector<size_t> from;
-    if (state.strict) {
-        for (size_t i = 0; i < n; ++i) {
-            if (state.connected[i]) from.push_back(i);
-        }
+    for (size_t i = 0; i < n; ++i) {
+        if (state.connected[i]) from.push_back(i);
     }
 
     static const double reach = [] {
@@ -1222,6 +1341,23 @@ void GridRouter::FinishSearches(NetSearch& state, SearchRequest* requests, doubl
     // sequential route); the other pads' are final only in negotiated mode,
     // where reachability does not depend on how far the tree has grown.
     // A cluster's failure is not final: the pad gets another try from the tree.
+    auto Windowed = [&](const SearchCosts& c) {
+        return c.windowX0 > 0 || c.windowY0 > 0 || c.windowX1 < m_grid.Width() - 1 || c.windowY1 < m_grid.Height() - 1;
+    };
+    // A negotiated path along its window's edge may have wanted to go further:
+    // the net's windows grow from its next route on (as in VPR).
+    auto touchesEdge = [&](const std::vector<uint32_t>& path, const SearchCosts& c) {
+        const int x0 = std::max(0, c.windowX0), y0 = std::max(0, c.windowY0);
+        const int x1 = std::min(m_grid.Width() - 1, c.windowX1), y1 = std::min(m_grid.Height() - 1, c.windowY1);
+        for (uint32_t cell : path) {
+            const int x = m_grid.XOf(cell), y = m_grid.YOf(cell);
+            if ((x == x0 && x0 > 0) || (y == y0 && y0 > 0) || (x == x1 && x1 < m_grid.Width() - 1) ||
+                (y == y1 && y1 < m_grid.Height() - 1)) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::vector<size_t> found;
     for (size_t j = 0; j < count; ++j) {
         const SearchRequest& request = requests[j];
@@ -1231,6 +1367,11 @@ void GridRouter::FinishSearches(NetSearch& state, SearchRequest* requests, doubl
         m_stats.expansions += expansions;
         if (request.found) {
             found.push_back(j);
+            if (!state.strict && !state.windowGrown && Windowed(state.targetCosts[j]) &&
+                touchesEdge(request.path, state.targetCosts[j])) {
+                ++job.windowGrowth;
+                state.windowGrown = true;
+            }
             continue;
         }
         ++m_stats.failed_searches;
@@ -1252,6 +1393,8 @@ void GridRouter::FinishSearches(NetSearch& state, SearchRequest* requests, doubl
                 state.failed[g] = 1;
                 if (!state.strict) job.unreachable[g] = 1; // no path to any of its copper
             }
+        } else if (!state.strict && Windowed(state.targetCosts[j])) {
+            state.unwindowed[next] = 1; // the window may have cut it off: search again everywhere
         } else if (!state.strict) {
             job.unreachable[next] = 1;
             state.failed[next] = 1;
@@ -1352,11 +1495,14 @@ void GridRouter::RouteNets(const std::vector<NetJob*>& jobs, bool strict)
         active.swap(started);
     }
     std::vector<SearchRequest> requests;
+    std::vector<std::pair<NetJob*, size_t>> requestTarget; // per request: its net and target group
     while (!active.empty()) {
         requests.clear();
+        requestTarget.clear();
         for (size_t i : active) {
             const NetSearch& state = states[i];
             for (size_t t = 0; t < state.targets.size(); ++t) {
+                requestTarget.emplace_back(state.job, state.targets[t]);
                 SearchRequest r;
                 r.net = state.job->code;
                 r.sources = state.targetFrom[t];
@@ -1365,10 +1511,51 @@ void GridRouter::RouteNets(const std::vector<NetJob*>& jobs, bool strict)
                 requests.push_back(std::move(r));
             }
         }
+        // Target bounds (RoutingSettings::target_bound_mm), computed on the CPU.
+        static const char* envBoundMm = std::getenv("AUTOROUTER_TARGET_BOUND_MM");
+        static const char* envBoundMin = std::getenv("AUTOROUTER_BOUND_MIN_EXP");
+        const double boundMm = envBoundMm ? std::atof(envBoundMm) : m_settings.target_bound_mm;
+        const uint32_t boundMinExpansions =
+            envBoundMin ? static_cast<uint32_t>(std::atoll(envBoundMin)) : kBoundMinExpansions;
+        auto lastExpansions = [&](size_t j) -> uint32_t& {
+            NetJob& job = *requestTarget[j].first;
+            if (job.lastExpansions.size() != job.terminals.size()) job.lastExpansions.assign(job.terminals.size(), 0);
+            return job.lastExpansions[requestTarget[j].second];
+        };
+        if (boundMm > 0.0 && !strict) {
+            const auto boundStart = Clock::now();
+            const int margin = std::max(1, static_cast<int>(std::lround(boundMm / m_grid.Pitch())));
+            if (m_boundMaps.size() < requests.size()) m_boundMaps.resize(requests.size());
+            for (size_t j = 0; j < requests.size(); ++j) {
+                if (lastExpansions(j) < boundMinExpansions) continue; // its last search was cheap: no bound
+                TargetBound(m_grid, requests[j].net, *requests[j].targets, margin,
+                            static_cast<float>(m_settings.via_cost), requests[j].costs, m_boundMaps[j]);
+            }
+            m_stats.bound_ms += MsSince(boundStart);
+        }
         const auto start = Clock::now();
         m_search->FindPaths(requests);
+        for (size_t j = 0; j < requests.size(); ++j) {
+            lastExpansions(j) = static_cast<uint32_t>(std::min<uint64_t>(requests[j].expansions, UINT32_MAX));
+        }
         uint64_t longest = 0;
-        for (const SearchRequest& r : requests) longest = std::max<uint64_t>(longest, r.expansions);
+        auto bucketOf = [&](uint64_t e) {
+            size_t b = 0;
+            for (uint64_t limit = 10; e >= limit && b + 1 < m_passBuckets.size(); limit *= 10) ++b;
+            return b;
+        };
+        static const long long logAbove = [] {
+            const char* env = std::getenv("AUTOROUTER_LOG_SEARCHES");
+            return env ? std::atoll(env) : 0LL;
+        }();
+        for (const SearchRequest& r : requests) {
+            if (logAbove > 0 && static_cast<long long>(r.expansions) >= logAbove) LogSearch(r);
+            longest = std::max<uint64_t>(longest, r.expansions);
+            SizeBucket& bucket = m_passBuckets[bucketOf(r.expansions)];
+            (r.found ? bucket.found : bucket.failed) += 1;
+            (r.found ? bucket.foundExp : bucket.failedExp) += static_cast<long long>(r.expansions);
+        }
+        m_passBuckets[bucketOf(longest)].critical += static_cast<long long>(longest);
         m_stats.critical_expansions += static_cast<long long>(longest);
         // Searches of a batch run together: share its time out evenly.
         const double ms = MsSince(start) / static_cast<double>(requests.size());

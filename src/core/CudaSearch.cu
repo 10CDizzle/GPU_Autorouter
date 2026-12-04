@@ -76,8 +76,13 @@ struct ScratchParams {
 struct QueryParams {
     int net, strict, ruleSet;
     float presentFactor;
+    float heuristicWeight; // > 1: weighted A* (paths at most this much costlier than the cheapest)
     int wx0, wy0, wx1, wy1; // window, inclusive, clamped to the grid
     int tx0, ty0, tx1, ty1; // target bounding box (heuristic)
+    int bx0, by0, bx1, by1; // target bound box (off if bx1 < bx0): outside, h >= distance to it + boundCost
+    float boundCost;
+    const float* boundDist; // inside the box: h >= boundDist[(l * bh + y - by0) * bw + x - bx0] (device memory)
+    int bw, bh;
     uint32_t generation;
     const uint32_t* sources;
     uint32_t sourceCount;
@@ -158,11 +163,25 @@ __global__ void __launch_bounds__(kBlock)
     const int nx = g.nx;
     const float pitch = g.pitch;
 
-    auto heuristic = [&](int x, int y) {
-        const int dx = max(0, max(q.tx0 - x, x - q.tx1));
-        const int dy = max(0, max(q.ty0 - y, y - q.ty1));
+    auto octile = [](int dx, int dy) {
         const int lo = min(dx, dy), hi = max(dx, dy);
-        return pitch * (static_cast<float>(hi - lo) + 1.41421356f * static_cast<float>(lo));
+        return static_cast<float>(hi - lo) + 1.41421356f * static_cast<float>(lo);
+    };
+    // As on the CPU: octile distance to the targets; with a target bound, at
+    // least the distance to its box plus the cost from its edge outside it,
+    // and the box's own cost-to-targets inside it.
+    auto heuristic = [&](int x, int y, int l) {
+        float h = q.heuristicWeight * pitch *
+                  octile(max(0, max(q.tx0 - x, x - q.tx1)), max(0, max(q.ty0 - y, y - q.ty1)));
+        if (q.bx1 >= q.bx0) {
+            const int bdx = max(0, max(q.bx0 - x, x - q.bx1)), bdy = max(0, max(q.by0 - y, y - q.by1));
+            if (bdx > 0 || bdy > 0) {
+                h = fmaxf(h, pitch * octile(bdx, bdy) + q.boundCost);
+            } else {
+                h = fmaxf(h, q.boundDist[(l * q.bh + (y - q.by0)) * q.bw + (x - q.bx0)]);
+            }
+        }
+        return h;
     };
     auto bestCost = [&]() { return CostOf(*reinterpret_cast<volatile unsigned long long*>(&sBest)); };
 
@@ -184,7 +203,7 @@ __global__ void __launch_bounds__(kBlock)
             continue;
         }
         sc.list[0][atomicAdd(&sCount[0], 1u)] = s;
-        atomicMin(&sMinStart, __float_as_uint(heuristic(x, y)));
+        atomicMin(&sMinStart, __float_as_uint(heuristic(x, y, l)));
     }
     __syncthreads();
     if (tid == 0) sThreshold = __uint_as_float(sMinStart) + g.delta;
@@ -221,8 +240,8 @@ __global__ void __launch_bounds__(kBlock)
             const int l = static_cast<int>(s / g.stride);
             const uint32_t planar = s - static_cast<uint32_t>(l) * g.stride;
             const float f = CostOf(LoadLabel(&sc.label[s])) +
-                            heuristic(static_cast<int>(planar % nx), static_cast<int>(planar / nx));
-            if (f >= bestCost()) continue;
+                            heuristic(static_cast<int>(planar % nx), static_cast<int>(planar / nx), l);
+            if (f >= fminf(bestCost(), kUnreachableCost)) continue; // cannot beat the best goal, or cannot reach one
             if (f > threshold) {
                 if (atomicExch(&sc.farStamp[s], band) != band) {
                     farList[atomicAdd(&sCount[far], 1u)] = s;
@@ -273,7 +292,7 @@ __global__ void __launch_bounds__(kBlock)
             }
 
             // Costs; drop illegal moves and ones that cannot beat the best goal.
-            const float best = bestCost();
+            const float best = fminf(bestCost(), kUnreachableCost); // a heuristic that large: walled in
             auto passable = [&](int2 c) { return c.x == 0 || c.x == net || c.y == net; };
             const uint32_t use = congestion & 0xFFFFu;
             float gStep = 0.0f;
@@ -286,10 +305,10 @@ __global__ void __launch_bounds__(kBlock)
                     cost += g.bendCost * static_cast<float>(min(turn, 8 - turn));
                 }
                 gStep = gs + cost;
-                okStep = gStep + heuristic(x2, y2) < best;
+                okStep = gStep + heuristic(x2, y2, l) < best;
             }
             const float gVia = gs + g.viaCost * (1.0f + pf * static_cast<float>(viaCongestion));
-            okVia = okVia && passable(cellVia) && gVia + heuristic(x, y) < best;
+            okVia = okVia && passable(cellVia) && gVia + heuristic(x, y, static_cast<int>(l2)) < best;
 
             // Label updates, then their consequences.
             auto settle = [&](uint32_t n, float ng, unsigned long long old, uint32_t goalStamp) {
@@ -309,12 +328,12 @@ __global__ void __launch_bounds__(kBlock)
             if (okVia) settle(nVia, gVia, oldVia, goalVia);
 
             // Boards with more than 9 allowed layers: the remaining via targets.
-            if (viaSiteOk && gVia + heuristic(x, y) < best) {
+            if (viaSiteOk && gVia < best) {
                 for (int k = dir + kGroup;; k += kGroup) {
                     const uint32_t lk = __fns(otherLayers, 0, k + 1);
                     if (lk >= 32u) break;
                     const uint32_t n = planar + lk * g.stride;
-                    if (!passable(r.cell[n])) continue;
+                    if (gVia + heuristic(x, y, static_cast<int>(lk)) >= best || !passable(r.cell[n])) continue;
                     settle(n, gVia, atomicMin(&sc.label[n], Label(gVia, s)), nearGoal ? sc.goalStamp[n] : 0u);
                 }
             }
@@ -577,6 +596,9 @@ private:
     uint32_t *h_paths = nullptr, *d_paths = nullptr; // m_slots regions of m_slotPath cells
     uint32_t *h_dirtyIndex = nullptr, *d_dirtyIndex = nullptr;
     uint16_t *h_dirtyValue = nullptr, *d_dirtyValue = nullptr;
+    // Target bounds' box maps: staged in pinned memory, copied to the device (read per heuristic).
+    float *h_bounds = nullptr, *d_boundsMapped = nullptr, *d_bounds = nullptr;
+    size_t m_boundCapacity = 0, m_boundDeviceCapacity = 0;
     size_t m_cellCapacity = 0, m_pathCapacity = 0, m_slotPath = 0;
     size_t m_dirtyIndexCapacity = 0, m_dirtyValueCapacity = 0;
 
@@ -816,6 +838,40 @@ bool CudaSearch::Launch(SearchRequest* const* requests, size_t count)
     for (size_t i = 0; i < count; ++i) totalCells += requests[i]->sources->size() + requests[i]->targets->size();
     if (!EnsurePinned(h_cells, d_cells, m_cellCapacity, totalCells)) return false;
 
+    // Target bounds' box maps, to device memory.
+    auto boundSize = [&](const SearchCosts& c) -> size_t {
+        if (c.boundX1 < c.boundX0 || !c.boundDist) return 0;
+        return static_cast<size_t>(c.boundX1 - c.boundX0 + 1) * static_cast<size_t>(c.boundY1 - c.boundY0 + 1) *
+               static_cast<size_t>(m_grid.Layers());
+    };
+    size_t totalBounds = 0;
+    for (size_t i = 0; i < count; ++i) totalBounds += boundSize(requests[i]->costs);
+    if (totalBounds > 0) {
+        if (!EnsurePinned(h_bounds, d_boundsMapped, m_boundCapacity, totalBounds)) return false;
+        if (totalBounds > m_boundDeviceCapacity) {
+            if (d_bounds) {
+                cudaFree(d_bounds);
+                m_device.erase(std::find(m_device.begin(), m_device.end(), static_cast<void*>(d_bounds)));
+                d_bounds = nullptr;
+            }
+            m_boundDeviceCapacity = 0;
+            const size_t capacity = std::max<size_t>(totalBounds, 1 << 18);
+            std::string error;
+            if (!DeviceAlloc(d_bounds, capacity, error)) return false;
+            m_boundDeviceCapacity = capacity;
+        }
+        size_t at = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t n = boundSize(requests[i]->costs);
+            std::memcpy(h_bounds + at, requests[i]->costs.boundDist, n * sizeof(float));
+            at += n;
+        }
+        if (cudaMemcpyAsync(d_bounds, h_bounds, totalBounds * sizeof(float), cudaMemcpyHostToDevice, m_stream) !=
+            cudaSuccess) {
+            return false;
+        }
+    }
+
     if (++m_generation == 0) { // goal stamps wrapped: clear them
         for (const ScratchParams& s : m_scratch) {
             if (cudaMemsetAsync(s.goalStamp, 0, m_grid.CellCount() * sizeof(uint32_t), m_stream) != cudaSuccess)
@@ -824,7 +880,7 @@ bool CudaSearch::Launch(SearchRequest* const* requests, size_t count)
         m_generation = 1;
     }
 
-    size_t offset = 0;
+    size_t offset = 0, boundOffset = 0;
     for (size_t i = 0; i < count; ++i) {
         const SearchRequest& r = *requests[i];
         const SearchCosts& costs = r.costs;
@@ -833,6 +889,22 @@ bool CudaSearch::Launch(SearchRequest* const* requests, size_t count)
         q.strict = costs.strict ? 1 : 0;
         q.ruleSet = costs.ruleSet;
         q.presentFactor = costs.presentFactor;
+        q.heuristicWeight = std::max(1.0f, costs.heuristicWeight);
+        q.bx0 = costs.boundX0;
+        q.by0 = costs.boundY0;
+        q.bx1 = costs.boundX1;
+        q.by1 = costs.boundY1;
+        q.boundCost = costs.boundCost;
+        q.boundDist = nullptr;
+        q.bw = q.bh = 0;
+        if (const size_t n = boundSize(costs)) {
+            q.boundDist = d_bounds + boundOffset;
+            q.bw = costs.boundX1 - costs.boundX0 + 1;
+            q.bh = costs.boundY1 - costs.boundY0 + 1;
+            boundOffset += n;
+        } else {
+            q.bx1 = q.bx0 - 1; // no map: no bound
+        }
         q.wx0 = std::max(0, costs.windowX0);
         q.wy0 = std::max(0, costs.windowY0);
         q.wx1 = std::min(m_grid.Width() - 1, costs.windowX1);
