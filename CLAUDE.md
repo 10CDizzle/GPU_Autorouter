@@ -6,6 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 GPU_Autorouter is a PCB autorouting application built with C++17 and wxWidgets 3.3.0. It parses KiCad PCB files (.kicad_pcb) and is building automated trace routing (A* / negotiated congestion). The project is designed to support GPU acceleration via CUDA (currently optional - builds with or without CUDA toolkit).
 
+User-facing documentation: `readme.md` (landing page) and `docs/1-...8-*.md` (primer, how it works,
+GPU, development process, why this approach, build & run, code tour, status & roadmap; images in
+`docs/images`). Keep their numbers and option lists in step with the code when behaviour changes.
+
 ## Build System
 
 This project uses CMake (minimum version 3.18) with a modular structure:

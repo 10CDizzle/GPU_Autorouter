@@ -1,0 +1,172 @@
+# 6. Building and running
+
+[Home](../readme.md) · [1 Primer](1-autorouting-primer.md) · [2 How it works](2-how-it-works.md) · [3 GPU](3-gpu-acceleration.md) ·
+[4 Process](4-development-process.md) · [5 Why this approach](5-why-this-approach.md) ·
+**6 Build & run** · [7 Code tour](7-code-tour.md) · [8 Status](8-status-and-roadmap.md)
+
+---
+
+## Requirements
+
+| What | Version | Notes |
+|---|---|---|
+| Windows | 10 or 11 | the supported platform today |
+| Visual Studio 2022 or VS 2022 Build Tools | with "Desktop development with C++" | provides the MSVC compiler and a bundled CMake |
+| CMake | 3.18 or newer (3.24+ recommended) | VS ships one at `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`; it is not on `PATH` by default |
+| wxWidgets source | 3.3.0 | unpack to `lib/wxWidgets-3.3.0/` (not tracked in git); built from source as a static library. Catch2, used by the tests, comes from its `3rdparty` folder |
+| CUDA Toolkit | 12.x, **optional** | with its Visual Studio integration. Without it everything still builds and routes on the CPU |
+| NVIDIA GPU | optional | any GPU CUDA 12 supports; developed on an RTX 4090 |
+
+## Build
+
+From the repository root:
+
+```bash
+# Configure. CUDA is detected automatically; by default code is compiled for the GPU in this machine.
+cmake -B build/windows-msvc-debug -S .
+#   or use the preset:   cmake --preset windows-msvc-debug
+#   to target a specific GPU generation, e.g. RTX 40xx:   -DCMAKE_CUDA_ARCHITECTURES=89
+
+# Build everything (use Release for real routing; Debug is much slower)
+cmake --build build/windows-msvc-debug --config Release
+
+# Or just some targets
+cmake --build build/windows-msvc-debug --config Release --target RouteBoard AutorouterTests
+```
+
+The first build compiles wxWidgets, which takes a while; later builds are incremental.
+
+| Output | Path (Release) |
+|---|---|
+| Desktop app | `build/windows-msvc-debug/bin/Release/PCBAutorouterApp.exe` |
+| Command-line router | `build/windows-msvc-debug/bin/Release/RouteBoard.exe` |
+| Test suite | `build/windows-msvc-debug/tests/Release/AutorouterTests.exe` |
+
+When configuring, CMake reports `Found CUDA Toolkit 12.x. Enabling CUDA language support.` if the GPU
+back end will be built.
+
+---
+
+## The desktop app
+
+```bash
+PCBAutorouterApp.exe                         # start empty; File > Open
+PCBAutorouterApp.exe path/to/board.kicad_pcb # open a board straight away
+```
+
+![A net highlighted in the app](images/gui_highlight.jpg)
+
+| To | Do |
+|---|---|
+| Open a board | File > Open (Ctrl+O), or pass it on the command line |
+| Route | Tools > Autorouter (Ctrl+Alt+R) or the **Route** toolbar button: pick nets, rules, layers and options, then OK |
+| Cancel routing | **Cancel** toolbar button, Tools > Cancel Routing (Ctrl+.) - the board is left unchanged |
+| Zoom | mouse wheel (about the cursor), toolbar buttons, `+` / `-`, Zoom To Area |
+| Pan | drag with any mouse button, or the arrow keys |
+| Fit the board | Zoom To Fit, or `Home` |
+| Highlight a net | click a pad, track or via; click again or press `Esc` to clear |
+| Show/hide layers | tick boxes in the Layers panel |
+| Night mode | View > Night Mode (Ctrl+N) |
+
+Routing runs in the background: the status bar shows progress pass by pass, and the view stays
+usable. When it finishes, the routed board replaces the shown one and any unrouted connections appear
+as dashed lines.
+
+The **Autorouter dialog** has four tabs:
+
+- **General** - which nets to route, and the number of negotiation passes;
+- **Sizes & Clearances** - rules for nets in the Default class; whether other net classes use their own rules;
+- **Layers** - which copper layers may be used;
+- **Advanced** - grid pitch, via cost, bend cost, preferred layer directions (experimental),
+  and **Search on the GPU** (on by default when a GPU is available).
+
+The app can also route headlessly and print JSON:
+`PCBAutorouterApp.exe -t --pcb board.kicad_pcb`.
+
+> **Note:** routed copper is not yet written back to a `.kicad_pcb` file; see
+> [Status and roadmap](8-status-and-roadmap.md).
+
+---
+
+## The command-line router: `RouteBoard`
+
+`RouteBoard` loads a board, routes every routable net with the board's own design rules, checks the
+result, and writes `<name>_before.svg` and `<name>_after.svg` pictures.
+
+```bash
+RouteBoard.exe tests/pcb_files/medium_density/interf_u.kicad_pcb --out-dir out
+```
+
+```
+Board:   interf_u
+Layers:  2 (F.Cu B.Cu)
+Size:    115.6 x 108.2 mm
+Items:   379 pads, 731 tracks, 84 vias, 1 zones
+Nets:    174 declared, 110 routable
+Rules:   track 0.400, clearance 0.254, via 1.400/0.600 mm (interf_u.kicad_pro)
+Routing: 110 nets, grid 0.100 mm, 15 passes, searching on the GPU (NVIDIA GeForce RTX 4090 (compute 8.9, 24563 MB))
+Result:  Routed 104 of 110 nets: 4435.6 mm of track, 105 vias, 15 passes. (94.5%) in 6.46 s
+Check:   0 clearance violations, 0 pad-entry exceptions, 0 routed nets not connected
+Phases:  grid 149 ms, prepare 10 ms, negotiate 6142 ms, strict 161 ms, emit 0 ms
+Search:  1606 searches in 1245 batches (27 failed, 27 of them strict in 96 ms; ...), 5829 ms in search ...
+Nodes:   182008558 expansions (2879773 in failed searches), 31.2 M/s
+```
+
+The lines are: what was read (sizes, items, nets, rules and where the rules came from), the routing
+result, the independent check, where the time went, and the search effort.
+
+| Option | Meaning |
+|---|---|
+| `--out-dir DIR` | where to write the SVGs (default: current folder) |
+| `--passes N` | negotiation passes (default 15) |
+| `--pitch MM` | grid pitch (default from the board's rules) |
+| `--no-route` | only print the board summary and the "before" picture |
+| `--via-cost MM` | cost of a via in mm of track (default 1.0) |
+| `--bend-cost MM` | cost per 45-degree turn in mm of track (default 0.2) |
+| `--directions` / `--no-directions` | preferred layer directions (default off) |
+| `--wrong-way F` | cost factor against a layer's direction (default 1.5) |
+| `--no-net-classes` | route every net with the Default class rules |
+| `--gpu` / `--cpu` | force the search back end (default: GPU if available) |
+
+**Exit codes:** 0 = success, 1 = the board could not be loaded, 2 = bad arguments,
+3 = the check found a clearance violation or a disconnected "routed" net.
+
+### Pictures of every sample board
+
+```powershell
+pwsh ./tools/render_boards.ps1                 # all boards -> build/route_images (PNG + SVG + summary.txt)
+pwsh ./tools/render_boards.ps1 -Filter A64     # just one
+```
+
+The PNG conversion uses headless Chrome or Edge if installed; otherwise you get the SVGs.
+
+---
+
+## Tests
+
+```bash
+AutorouterTests.exe                 # the fast suite: parser, geometry, checker, routing, GPU-vs-CPU
+AutorouterTests.exe "[parser]"      # one area: [parser] [boards] [routing] [cuda] [geometry] [check] ...
+AutorouterTests.exe "[slow]"        # full routes of every sample board, CPU and GPU - use a Release build
+ctest --test-dir build/windows-msvc-debug -C Release --output-on-failure
+```
+
+GPU tests skip themselves with a warning when no CUDA device is available. To add a sample board,
+drop its `.kicad_pcb` (and `.kicad_pro`) anywhere under `tests/pcb_files/`; it is picked up
+automatically. Then add its baseline to the `[slow]` test in `tests/RoutingTests.cpp`.
+
+---
+
+## Tuning and diagnostics
+
+| Environment variable | Effect |
+|---|---|
+| `AUTOROUTER_CUDA_STATS=1` | print GPU statistics after a run (rounds, launches, batch sizes, cycles) |
+| `AUTOROUTER_CUDA_SLOTS=N` | cap the number of concurrent GPU searches |
+| `AUTOROUTER_CUDA_DELTA=P` | GPU band width in grid pitches (default 32) |
+| `AUTOROUTER_BATCH_SEPARATION=mm` | experiment: spacing between nets in a batch (negative = ignore overlap) |
+| `AUTOROUTER_SPECULATIVE_REACH=f` | experiment: search several pads per net per step (0 = off) |
+
+---
+
+[← 5. Why this approach](5-why-this-approach.md) · Next: [7. Code tour →](7-code-tour.md)
