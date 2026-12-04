@@ -120,7 +120,7 @@ board in one go. The desktop app shows the same thing live and can highlight any
 - **Small, described commits.** Each commit message says what changed, why, and what was measured.
 - **The project notes stay current.** `CLAUDE.md` holds concise engineering notes: build commands,
   architecture, conventions, current status and the experiment switches. They are updated in the
-  same commit as the change they describe; AI coding assistants also read them.
+  same commit as the change they describe.
 - **Decisions with trade-offs are made explicitly.** For example: plain C++ types in the core
   instead of wx types, the order of the work, and making the GPU the default only once it was ahead
   on every board.

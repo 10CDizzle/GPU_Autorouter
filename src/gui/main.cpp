@@ -533,7 +533,8 @@ void MyFrame::OnAbout(wxCommandEvent& event)
     aboutInfo.SetName("GPU PCB Autorouter");
     aboutInfo.SetVersion("0.1.0");
     aboutInfo.SetDescription(_("A hardware-accelerated autorouter for printed circuit boards."));
-    aboutInfo.SetCopyright("(C) 2024 Chris");
+    aboutInfo.SetCopyright("(C) 2025-2026 Chris");
+    aboutInfo.SetLicence("MIT licence - see the LICENSE file.");
     aboutInfo.SetWebSite("https://github.com/Chris-plus-plus/GPU_Autorouter", "Project GitHub Page");
     aboutInfo.AddDeveloper("Chris");
     // You can add more info like license, etc.

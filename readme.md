@@ -135,6 +135,8 @@ docs/        this documentation
 
 ## Licence and credits
 
-The sample boards come from open-source projects and KiCad's demo set. Their sources and licences
-are listed in [`tests/pcb_files/credits.txt`](tests/pcb_files/credits.txt); the KiCad demo boards
-are GPLv3 or later. The project itself does not have a licence file yet.
+The project is released under the [MIT licence](LICENSE).
+
+The sample boards in `tests/pcb_files` are third-party designs used as test data and keep their own
+terms. Their sources are listed in [`tests/pcb_files/credits.txt`](tests/pcb_files/credits.txt); the
+KiCad demo boards are GPLv3 or later.

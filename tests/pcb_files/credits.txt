@@ -2,8 +2,11 @@ This directory contains KiCad project files used for testing the GPU_Autorouter.
 The original projects are sourced from the following locations:
 
 Project: high_density_smd
-Original Name: MLX90640-Thermal-Camera
+Original Name: MLX90640-Thermal-Camera (Circuit Digest)
 Source: https://github.com/jobitjoseph/MLX90640-Thermal-Camera
+        (copy taken from https://github.com/Circuit-Digest/MLX90640-Thermal-Camera, commit 0094ad7)
+Files: Thermal_Camera.kicad_pcb and Thermal_Camera.kicad_pro only, unmodified, as test data.
+Licence: none declared by the upstream repositories.
 
 Project: mixed_components
 Original Name: A64-OLinuXino (and other variants)
