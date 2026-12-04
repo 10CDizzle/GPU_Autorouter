@@ -197,6 +197,8 @@ public:
 
     /** Removes all tracks and vias belonging to the given nets. */
     void RemoveRouting(const std::vector<int>& netCodes);
+    /** Nets whose original tracks and vias RemoveRouting has removed (sorted). */
+    const std::vector<int>& GetReroutedNets() const { return m_reroutedNets; }
 
     const std::vector<PcbTrack>& GetTracks() const { return m_tracks; }
     const std::vector<PcbVia>& GetVias() const { return m_vias; }
@@ -217,6 +219,7 @@ private:
     std::unordered_map<int, size_t> m_netIndexByCode;
 
     std::vector<PcbTrack> m_tracks;
+    std::vector<int> m_reroutedNets;
     std::vector<PcbVia> m_vias;
     std::vector<PcbPad> m_pads;
     std::vector<PcbZone> m_zones;

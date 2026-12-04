@@ -17,6 +17,9 @@ using SexpAtom = std::string;
 class SexpNode {
 public:
     std::variant<SexpAtom, SexpList> value;
+    // Where the node is in the parsed text: [begin, end) byte offsets, so a
+    // file can be edited in place (e.g. by the board writer).
+    size_t begin = 0, end = 0;
 
     bool isAtom() const { return std::holds_alternative<SexpAtom>(value); }
     bool isList() const { return std::holds_alternative<SexpList>(value); }

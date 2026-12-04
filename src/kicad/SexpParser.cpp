@@ -40,13 +40,19 @@ SexpNode SexpParser::parseNode()
     if (eof()) {
         fail("Unexpected end of input");
     }
-    if (peek() == '(') {
-        return SexpNode{parseList()};
-    }
+    const size_t begin = m_pos;
     if (peek() == ')') {
         fail("Unexpected ')'");
     }
-    return SexpNode{parseAtom()};
+    SexpNode node;
+    if (peek() == '(') {
+        node.value = parseList();
+    } else {
+        node.value = parseAtom();
+    }
+    node.begin = begin;
+    node.end = m_pos;
+    return node;
 }
 
 SexpList SexpParser::parseList()

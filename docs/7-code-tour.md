@@ -42,6 +42,7 @@ The test executable links only the core libraries, so a violation breaks the bui
 | `GridRouter.h/.cpp` | Negotiated congestion: jobs per net, batches, halos, rip-up, strict pass, emitting tracks |
 | `BoardCheck.h/.cpp` | Independent clearance and connectivity checks; `PourRefill` (pours refilled around new copper); `CopperIndex` for exact gap queries |
 | `SvgExport.h/.cpp` | Board -> SVG picture (used by `RouteBoard`) |
+| `PcbWriter.h/.cpp` | Routed board -> `.kicad_pcb`: edits a copy of the source text, in its own dialect |
 | `AutorouterCore.h/.cpp` | The facade: load a file, `DefaultSettingsFor(board)`, `Route(settings, nets)` |
 
 ## Using the core from your own code
@@ -104,6 +105,7 @@ inline-board test in `tests/PcbParserTests.cpp` with a hand-computed expectation
 | `BoardCheckTests.cpp` | the checker itself |
 | `CudaSearchTests.cpp` | GPU search vs CPU A\* (`[cuda]`) |
 | `PourTests.cpp` | pour fills, pad-to-pour contact, the refill check, routing through pours (`[pours]`) |
+| `WriterTests.cpp` | routed boards written back and re-read, per file format; untouched items kept verbatim (`[writer]`) |
 | `TestBoards.h/.cpp` | finding the sample boards; `LoadBoardCached()` (Catch2 re-runs a test per section, so boards are parsed once) |
 
 ---

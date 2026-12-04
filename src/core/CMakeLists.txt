@@ -11,6 +11,7 @@ add_library(AutorouterCore
     GridRouter.cpp
     BoardCheck.cpp
     SvgExport.cpp
+    PcbWriter.cpp
     AutorouterCore.cpp
 )
 

@@ -19,6 +19,7 @@
 | Desktop app: board view, net highlighting, routing on a worker thread with cancel | done |
 | Command-line routing with statistics and pictures | done |
 | Copper pours: refilled around new copper, connecting their nets; checked independently | done, opt-in (`--pours`) |
+| Saving the routed board as a `.kicad_pcb` (KiCad 4-10 formats) | done; not yet opened in KiCad itself (no KiCad on the dev machine) |
 
 ### Results on the sample boards
 
@@ -49,8 +50,10 @@ was kept (not rerouted) is grey; dashed lines are the remaining unrouted connect
   ground pins under a BGA, where other nets' escape vias perforate the plane, often can't count on
   the plane and need tracks of their own. Pour shapes aren't regenerated either: the stored fill is
   only ever cut back, never grown into space that freed up.
-- **Routed copper isn't saved to KiCad yet.** Results are shown in the app and as pictures; writing
-  them back into a `.kicad_pcb` (or a Specctra session) is still to do.
+- **Saved boards need a pour refill in KiCad.** The saved `.kicad_pcb` keeps the pours' old fill.
+  Nets the router could not finish lose their original routing (it was replaced), and groups that
+  listed removed tracks keep their now-missing members (KiCad skips them). The writer is verified by
+  re-reading its output with this project's parser and checks, not yet by KiCad's own DRC.
 - **Through vias only.** Blind and buried vias (between inner layers only) aren't used.
 - **Existing routing of the nets being routed is replaced.** Keeping hand-routed pieces and routing
   around them isn't supported yet (copper of *other* nets is respected).
@@ -76,8 +79,9 @@ Roughly in order of value:
    The six power nets A64 failed without pours connect through their planes with them. The cost is
    ground pins under BGAs. A finer model of the plane between vias there (KiCad keeps thin webs) is
    the next step for pours.
-2. **Write results back** into the `.kicad_pcb` file (new `segment` and `via` items), so routed boards
-   can be opened in KiCad.
+2. ~~**Write results back**~~ - done: File > Save Routed Board As..., `RouteBoard --save-board`.
+   Next: run KiCad's DRC (`kicad-cli pcb drc`) on the saved sample boards, and offer to keep a
+   failed net's original routing.
 3. **Bigger safe GPU batches.** On dense boards batches average 1.1-1.4 nets because most nets'
    areas overlap. Finer conflict detection (e.g. by actual search region) could raise that safely.
 4. **Keep pre-routed copper** of the nets being routed, and route around it.

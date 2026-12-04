@@ -103,6 +103,7 @@ void PcbData::Clear()
     m_nets.clear();
     m_netIndexByCode.clear();
     m_tracks.clear();
+    m_reroutedNets.clear();
     m_vias.clear();
     m_pads.clear();
     m_zones.clear();
@@ -279,6 +280,9 @@ void PcbData::RemoveRouting(const std::vector<int>& netCodes)
     auto inSet = [&](int code) {
         return std::find(netCodes.begin(), netCodes.end(), code) != netCodes.end();
     };
+    m_reroutedNets.insert(m_reroutedNets.end(), netCodes.begin(), netCodes.end());
+    std::sort(m_reroutedNets.begin(), m_reroutedNets.end());
+    m_reroutedNets.erase(std::unique(m_reroutedNets.begin(), m_reroutedNets.end()), m_reroutedNets.end());
     m_tracks.erase(std::remove_if(m_tracks.begin(), m_tracks.end(),
                                   [&](const PcbTrack& t) { return inSet(t.netCode); }),
                    m_tracks.end());

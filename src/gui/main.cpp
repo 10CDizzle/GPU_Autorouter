@@ -6,12 +6,14 @@
 #include <wx/aboutdlg.h>
 #include <wx/cmdline.h>
 #include <wx/artprov.h>
+#include <wx/filename.h>
 
 #include "gui/LayerControlPanel.h"
 #include "gui/PcbCanvas.h"
 #include "gui/AutorouterDialog.h"
 #include "core/AutorouterCore.h"
 #include "core/PcbData.h"
+#include "core/PcbWriter.h"
 #include <atomic>
 #include <memory>
 #include <thread>
@@ -25,7 +27,8 @@ enum
     ID_ZoomToArea,
     ID_LayerVisibilityChanged,
     ID_ZoomAreaComplete,
-    ID_CancelRouting
+    ID_CancelRouting,
+    ID_SaveRoutedBoard
 };
 
 // Define a new application type, derived from wxApp
@@ -62,6 +65,7 @@ private:
 
     // Path for the current session file
     wxString m_sessionFilePath;
+    wxString m_boardPath; // the .kicad_pcb the board was loaded from
     wxMenuItem* m_saveMenuItem;
     wxMenuItem* m_saveAsMenuItem;
 
@@ -71,6 +75,7 @@ private:
     void OnOpenSes(wxCommandEvent& event);
     void OnSave(wxCommandEvent& event);
     void OnSaveAs(wxCommandEvent& event);
+    void OnSaveRoutedBoard(wxCommandEvent& event);
     void OnToggleNightMode(wxCommandEvent& event);
     void OnExit(wxCommandEvent& event);
     void OnAutorouter(wxCommandEvent& event);
@@ -179,6 +184,8 @@ MyFrame::MyFrame()
     menuFile->AppendSeparator();
     m_saveMenuItem = menuFile->Append(wxID_SAVE, "&Save\tCtrl-S");
     m_saveAsMenuItem = menuFile->Append(wxID_SAVEAS, "Save &As...");
+    menuFile->Append(ID_SaveRoutedBoard, "Save Routed &Board As...\tCtrl-Shift-S",
+                     "Write the board with its new routing as a .kicad_pcb file");
     menuFile->AppendSeparator();
     menuFile->Append(wxID_EXIT); // Use a standard ID for the Exit item
 
@@ -246,6 +253,7 @@ MyFrame::MyFrame()
     Bind(wxEVT_MENU, &MyFrame::OnOpenSes, this, wxID_ADD);
     Bind(wxEVT_MENU, &MyFrame::OnSave, this, wxID_SAVE);
     Bind(wxEVT_MENU, &MyFrame::OnSaveAs, this, wxID_SAVEAS);
+    Bind(wxEVT_MENU, &MyFrame::OnSaveRoutedBoard, this, ID_SaveRoutedBoard);
     Bind(wxEVT_MENU, &MyFrame::OnToggleNightMode, this, ID_ToggleNightMode);
     Bind(wxEVT_MENU, &MyFrame::OnAutorouter, this, ID_Autorouter);
     Bind(wxEVT_MENU, &MyFrame::OnCancelRouting, this, ID_CancelRouting);
@@ -268,6 +276,7 @@ void MyFrame::UpdateRoutingCommands()
         if (bar->FindItem(id)) bar->Enable(id, !m_routing);
         m_toolBar->EnableTool(id, !m_routing);
     }
+    bar->Enable(ID_SaveRoutedBoard, !m_routing && !m_boardPath.IsEmpty());
     bar->Enable(ID_CancelRouting, m_routing);
     m_toolBar->EnableTool(ID_CancelRouting, m_routing);
 }
@@ -300,6 +309,8 @@ bool MyFrame::OpenBoard(const wxString& path)
     // Start from the board's own design rules.
     m_routingSettings = AutorouterCore::DefaultSettingsFor(*m_core->getPcbData());
 
+    m_boardPath = path;
+    UpdateRoutingCommands();
     // A new design is loaded, so any previous session file path is invalid
     m_sessionFilePath.clear();
     m_saveMenuItem->Enable(true);
@@ -377,6 +388,22 @@ void MyFrame::OnSaveAs(wxCommandEvent& event)
     m_sessionFilePath = saveFileDialog.GetPath();
     m_canvas->SaveFile(m_sessionFilePath);
     SetTitle(wxString::Format("PCB Autorouter - %s", m_sessionFilePath));
+}
+
+void MyFrame::OnSaveRoutedBoard(wxCommandEvent&)
+{
+    if (m_boardPath.IsEmpty() || !m_core->getPcbData()) return;
+    wxFileName suggested(m_boardPath);
+    suggested.SetName(suggested.GetName() + "_routed");
+    wxFileDialog dialog(this, "Save routed board", suggested.GetPath(), suggested.GetFullName(),
+                        "KiCad PCB files (*.kicad_pcb)|*.kicad_pcb", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (dialog.ShowModal() == wxID_CANCEL) return;
+    std::string error;
+    if (!SaveRoutedKicadPcb(m_boardPath.utf8_string(), *m_core->getPcbData(), dialog.GetPath().utf8_string(), error)) {
+        wxMessageBox(wxString::FromUTF8(error), "Could not save the board", wxOK | wxICON_ERROR, this);
+        return;
+    }
+    SetStatusText("Saved " + dialog.GetPath() + " - refill its pours in KiCad (B) after opening.", 0);
 }
 
 void MyFrame::OnToggleNightMode(wxCommandEvent& event)

@@ -60,6 +60,7 @@ PCBAutorouterApp.exe path/to/board.kicad_pcb # open a board straight away
 |---|---|
 | Open a board | File > Open (Ctrl+O), or pass it on the command line |
 | Route | Tools > Autorouter (Ctrl+Alt+R) or the **Route** toolbar button: pick nets, rules, layers and options, then OK |
+| Save the routed board | File > Save Routed Board As... (Ctrl+Shift+S): a `.kicad_pcb` you can open in KiCad |
 | Cancel routing | **Cancel** toolbar button, Tools > Cancel Routing (Ctrl+.) - the board is left unchanged |
 | Zoom | mouse wheel (about the cursor), toolbar buttons, `+` / `-`, Zoom To Area |
 | Pan | drag with any mouse button, or the arrow keys |
@@ -84,8 +85,20 @@ The **Autorouter dialog** has four tabs:
 The app can also route headlessly and print JSON:
 `PCBAutorouterApp.exe -t --pcb board.kicad_pcb`.
 
-> **Note:** routed copper is not yet written back to a `.kicad_pcb` file; see
-> [Status and roadmap](8-status-and-roadmap.md).
+### Saving the result for KiCad
+
+**File > Save Routed Board As...** writes a `.kicad_pcb` (by default `<name>_routed.kicad_pcb`
+next to the original). The writer edits a copy of the original file:
+
+- the old tracks and vias of the rerouted nets go, along with their teardrops;
+- the new ones are added in the file's own format (KiCad 4/5, 6/7 or 8-10);
+- everything else (parts, pours, graphics, settings) is kept byte for byte.
+
+For KiCad 6+ boards the `.kicad_pro` (net classes and design rules) is copied alongside.
+
+After opening the file in KiCad, **refill the pours (B)**: they still hold the fill from before
+routing. Nets the router could not finish have no copper at all in the saved file, because their
+original routing was replaced too; route those by hand in KiCad.
 
 ---
 
@@ -128,6 +141,7 @@ result, the independent check, where the time went, and the search effort.
 | `--wrong-way F` | cost factor against a layer's direction (default 1.5) |
 | `--no-net-classes` | route every net with the Default class rules |
 | `--pours` / `--no-pours` | use the board's copper pours to connect their nets (default off) |
+| `--save-board` | also write the routed board as `<out-dir>/<name>_routed.kicad_pcb` (and copy its `.kicad_pro`) |
 | `--gpu` / `--cpu` | force the search back end (default: GPU if available) |
 
 **Exit codes:** 0 = success, 1 = the board could not be loaded, 2 = bad arguments,

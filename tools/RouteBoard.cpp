@@ -2,16 +2,18 @@
 //
 //   RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]
 //              [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions] [--no-net-classes]
-//              [--gpu|--cpu] [--pours|--no-pours]
+//              [--gpu|--cpu] [--pours|--no-pours] [--save-board]
 //
 // Prints a summary of the board, routes every routable net with the board's
 // own design rules, checks the result (clearance + connectivity) and writes
 // <name>_before.svg / <name>_after.svg into DIR (default: current directory).
+// --save-board also writes the routed board as DIR/<name>_routed.kicad_pcb.
 
 #include "core/AutorouterCore.h"
 #include "core/BoardCheck.h"
 #include "core/PathSearch.h"
 #include "core/PcbData.h"
+#include "core/PcbWriter.h"
 #include "core/SvgExport.h"
 
 #include <cstdio>
@@ -27,7 +29,7 @@ int Usage()
 {
     std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n"
                  "                  [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions]\n"
-                 "                  [--no-net-classes] [--gpu|--cpu] [--pours|--no-pours]\n";
+                 "                  [--no-net-classes] [--gpu|--cpu] [--pours|--no-pours] [--save-board]\n";
     return 2;
 }
 
@@ -50,6 +52,7 @@ int main(int argc, char** argv)
     double viaCost = -1, bendCost = -1, wrongWay = -1;
     int directions = -1; // -1: keep the default, 0: off, 1: on
     bool netClasses = true;
+    bool saveBoard = false;
     int poursOption = -1; // -1: keep the default, 0: off, 1: on
     SearchBackend backend = SearchBackend::Auto; // the GPU if there is one
     for (int i = 2; i < argc; ++i) {
@@ -68,6 +71,7 @@ int main(int argc, char** argv)
         else if (arg == "--cpu") backend = SearchBackend::Cpu;
         else if (arg == "--no-pours") poursOption = 0;
         else if (arg == "--pours") poursOption = 1;
+        else if (arg == "--save-board") saveBoard = true;
         else return Usage();
     }
 
@@ -190,5 +194,15 @@ int main(int argc, char** argv)
     const fs::path afterPath = outDir / (name + "_after.svg");
     WriteBoardSvg(board, afterPath.u8string(), after);
     std::cout << "Images:  " << (outDir / (name + "_before.svg")).u8string() << ", " << afterPath.u8string() << "\n";
+    if (saveBoard) {
+        const std::string routedPath = (outDir / (name + "_routed.kicad_pcb")).u8string();
+        std::string error;
+        if (SaveRoutedKicadPcb(boardPath, board, routedPath, error)) {
+            std::cout << "Board:   " << routedPath << "\n";
+        } else {
+            std::cerr << "error: " << error << "\n";
+            return 1;
+        }
+    }
     return (violations == 0 && disconnected == 0) ? 0 : 3;
 }

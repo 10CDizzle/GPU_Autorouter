@@ -173,6 +173,13 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   (`net_class` in KiCad 4/5 files, `.kicad_pro` for KiCad 6+) and a pitch of ~(track+clearance)/2.5.
 - `BoardCheck`: independent clearance check and connectivity check (`IsNetConnected`) used to
   validate router output; keep it independent of the grid.
+- `PcbWriter` (`WriteRoutedKicadPcb` / `SaveRoutedKicadPcb`): edits a copy of the source text, using
+  `SexpNode::begin/end` byte offsets. It cuts the segments/arcs/vias (and teardrop zones) of
+  `PcbData::GetReroutedNets()` and appends the autorouted tracks/vias before the final `)` in the
+  file's dialect: net codes, or net names for KiCad 10 (no net table); quoted layers if the file
+  quotes them; `uuid` (>= 20231007), `tstamp` (>= 2020) or no id. Numbers use `std::to_chars` (locale
+  safe). It copies the `.kicad_pro` next to a new destination. `RouteBoard --save-board`; GUI File >
+  Save Routed Board As.... Tested by re-reading (`WriterTests.cpp`); not yet validated with KiCad.
 
 Status (Release, see the `[slow]` test baselines): CPU (deterministic reference): 100% on
 Thermal_Camera, ecc83, pic_programmer, StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~130 s.
@@ -181,7 +188,7 @@ GPU (the default, RTX 4090): interf_u ~6 s vs 18-33 s, A64 ~387/411 in ~27 s, Ro
 moves interf_u between 104 and 110 on either back end, so compare back ends over several runs or
 settings, not one. Timings are noisy under machine load. All clearance-clean and connected. Tune with
 `RouteBoard --bend-cost/--via-cost/--directions/--no-net-classes/--cpu`.
-Blind vias and keeping pre-routes are not supported yet; routed copper is not written back to KiCad.
+Blind vias and keeping pre-routes are not supported yet.
 
 ## Testing
 

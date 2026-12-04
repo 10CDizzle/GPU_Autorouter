@@ -18,7 +18,7 @@ still unrouted when it stopped.*
 | | |
 |---|---|
 | **Input** | KiCad `.kicad_pcb` files from KiCad 4 (2017) to KiCad 10, plus the `.kicad_pro` project's net classes |
-| **Output** | Routed tracks and vias (shown in the app, or as SVG/PNG pictures from the command line) |
+| **Output** | A routed `.kicad_pcb` to open in KiCad, plus the app's live view and SVG/PNG pictures |
 | **Method** | Grid-based A* path search with *negotiated congestion* (PathFinder-style rip-up and reroute) |
 | **Acceleration** | CUDA path search on NVIDIA GPUs, with the CPU version kept as the reference and fallback |
 | **Guarantee** | Every result is checked by an independent clearance and connectivity checker |
@@ -63,8 +63,9 @@ cmake --build build/windows-msvc-debug --config Release                 # build 
 # Open a board in the app; then Tools > Autorouter
 build/windows-msvc-debug/bin/Release/PCBAutorouterApp.exe tests/pcb_files/medium_density/interf_u.kicad_pcb
 
-# Or route from the command line: prints statistics and writes before/after SVG pictures
-build/windows-msvc-debug/bin/Release/RouteBoard.exe tests/pcb_files/medium_density/interf_u.kicad_pcb --out-dir out
+# Or route from the command line: prints statistics, writes before/after SVG pictures
+# and (with --save-board) the routed board as out/interf_u_routed.kicad_pcb
+build/windows-msvc-debug/bin/Release/RouteBoard.exe tests/pcb_files/medium_density/interf_u.kicad_pcb --out-dir out --save-board
 
 # Run the tests
 build/windows-msvc-debug/tests/Release/AutorouterTests.exe
