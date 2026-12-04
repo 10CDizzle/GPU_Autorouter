@@ -54,6 +54,7 @@ pwsh ./tools/render_boards.ps1            # all boards -> build/route_images
 
 ```bash
 ./build/windows-msvc-debug/bin/Debug/PCBAutorouterApp.exe            # GUI
+./build/windows-msvc-debug/bin/Debug/PCBAutorouterApp.exe board.kicad_pcb   # GUI, opening a board
 ./build/windows-msvc-debug/bin/Debug/PCBAutorouterApp.exe -t --pcb <file.kicad_pcb>   # headless, prints JSON
 ```
 
@@ -75,7 +76,14 @@ pwsh ./tools/render_boards.ps1            # all boards -> build/route_images
 
 3. **PCBAutorouterApp** (`src/gui/`) - wxWidgets GUI, the only target that links wxWidgets
    - Classes: `MyApp`, `MyFrame`, `PcbCanvas`, `LayerControlPanel`, `AutorouterDialog`
-   - Converts core types at its edge (`wxString::FromUTF8`, `Vec2` -> device points)
+   - Converts core types at its edge (`wxString::FromUTF8`, `Vec2` -> screen points)
+   - `PcbCanvas`: own double-precision view transform (screen = mm * scale + offset), anti-aliased
+     `wxGraphicsContext` (Direct2D on Windows), culls to the window, batches paths per layer/colour.
+     Wheel zooms about the cursor, any-button drag pans, a click highlights a net, failed nets are
+     drawn as a dashed ratsnest (`SpanningTreeEdges`).
+   - Routing runs on a `std::thread` against a copy of the board; progress and the result come back
+     through `CallAfter`; Tools > Cancel Routing sets `cancel_requested` (the board stays unchanged).
+     Closing the window cancels and joins first.
 
 ### Board Model Conventions
 
@@ -129,7 +137,10 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   negotiated pass are not searched again. `RoutingResult::stats` breaks down time, searches and
   expansions; `RouteBoard` prints it. Profile: >99% of time is A* search (~3.8 M expansions/s).
 - Batches: nets are routed in batches of up to `PathSearch::BatchSize()` (1 on the CPU, so the order
-  is the classic sequential one). Each step searches one more pad of every net in the batch at once.
+  is the classic sequential one). Each step searches one more pad of every net in the batch at once
+  (`NetSearch` / `NextTargets` / `FinishSearches`). Searching several pads of one net per step is
+  implemented but off (`AUTOROUTER_SPECULATIVE_REACH`): measured, it was no faster - a batch lasts
+  as long as its longest search - and completed slightly fewer nets.
   Negotiated batches only hold nets whose terminal boxes are >= 1 mm apart (letting overlapping nets
   route blind to each other stopped negotiation converging); strict batches only hold nets whose
   windows plus the largest keep-out cannot touch, so the output stays clearance-clean.
@@ -140,12 +151,13 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
 - `BoardCheck`: independent clearance check and connectivity check (`IsNetConnected`) used to
   validate router output; keep it independent of the grid.
 
-Status (Release, CPU, see the `[slow]` test baselines): 100% on Thermal_Camera, ecc83, pic_programmer,
-StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~135 s. GPU (`RouteBoard --gpu`, RTX 4090):
-interf_u 6-10 s vs 18-33 s, A64 384/411 in 55 s, RoyalBlue 49/69 in 8 s. Completion is chaotic:
-a +-10% bend-cost change moves interf_u between 104 and 110 on either back end, so compare back ends
-over several settings, not one run. Timings are noisy under machine load. All clearance-clean and
-connected. Tune with `RouteBoard --bend-cost/--via-cost/--directions/--no-net-classes/--gpu`.
+Status (Release, see the `[slow]` test baselines): CPU (deterministic reference): 100% on
+Thermal_Camera, ecc83, pic_programmer, StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~130 s.
+GPU (the default, RTX 4090): interf_u ~6 s vs 18-33 s, A64 ~387/411 in ~27 s, RoyalBlue ~49/69 in
+~5 s; small boards are on par (~70 ms CUDA start-up). Completion is chaotic: a +-10% bend-cost change
+moves interf_u between 104 and 110 on either back end, so compare back ends over several runs or
+settings, not one. Timings are noisy under machine load. All clearance-clean and connected. Tune with
+`RouteBoard --bend-cost/--via-cost/--directions/--no-net-classes/--cpu`.
 Copper zones are ignored (not obstacles, not connections); blind vias and keeping pre-routes are not
 supported yet.
 
@@ -158,8 +170,10 @@ libraries - no wxWidgets - which also guards that the core stays wx-free. `tests
 - `PcbParserTests.cpp`: small inline boards in KiCad 4/5 and 6+ syntax with hand-computed expectations
 - `BoardRegressionTests.cpp`: exact counts/positions for the sample boards, plus a consistency check
   that free track ends land on same-net pads (catches placement and net-code bugs)
-- `RoutingTests.cpp`: synthetic boards with known answers + full Thermal_Camera route, checked for
-  clearance and connectivity. `"[slow]"` (hidden) routes every sample board - run it in Release.
+- `RoutingTests.cpp`: synthetic boards with known answers (on the default back end) + full
+  Thermal_Camera route (CPU), checked for clearance and connectivity. `"[slow]"` (hidden) routes every
+  sample board on the CPU (exact baselines) and on the GPU (floors below its run-to-run spread) - run
+  it in Release.
 - `BoardCheckTests.cpp`: the checker itself
 - `CudaSearchTests.cpp`: GPU search vs CPU A* on real grids with random congestion (same reachability,
   legal paths, comparable cost), and incremental congestion updates
@@ -181,18 +195,24 @@ Link targets: `wx::core`, `wx::base`. Only `src/gui/` may include wx headers.
 
 CMake enables the CUDA language if the toolkit is found (CUDA 12.9 and an RTX 4090 on the dev machine;
 `CMAKE_CUDA_ARCHITECTURES` defaults to `native`, the existing build tree uses 89). `src/core/CudaSearch.cu`
-is then compiled into AutorouterCore with `AUTOROUTER_HAS_CUDA`; without CUDA, `SearchBackend::Cuda`
-falls back to the CPU. Core headers must stay free of wx and CUDA headers (`CudaSearch.h` is plain C++).
+is then compiled into AutorouterCore with `AUTOROUTER_HAS_CUDA`; without CUDA, `SearchBackend::Cuda`/`Auto`
+fall back to the CPU. `RoutingSettings::search_backend` defaults to `Auto` (the GPU when there is one);
+tests that compare exact results pin `SearchBackend::Cpu`. Core headers must stay free of wx and CUDA headers (`CudaSearch.h` is plain C++).
 
-`CudaSearch` (one thread block per search, up to one per SM, each with its own scratch):
+`CudaSearch` (one 1024-thread block per search, up to one per SM; slots get their scratch on first use):
 - Near-far label-correcting wavefront with A* pruning, same cost model as `AStarSearch`. Labels are
   64-bit `cost << 32 | parent` updated with `atomicMin`; cells beyond the current f band wait in a
-  far list (band width `AUTOROUTER_CUDA_DELTA`, default 32 pitches). Enclosure probes for strict
-  searches run on the CPU (`AStarSearch::ProvenUnreachable`).
+  far list (band width `AUTOROUTER_CUDA_DELTA`, default 32 pitches: 12-16 looks better over 2-3
+  passes but is slower over full runs, whose later passes spread costs wider). Enclosure probes for
+  strict searches run on the CPU (`AStarSearch::ProvenUnreachable`).
+- Each round has two phases: a thread per frontier cell decides prune / far / expand (cheap, since
+  far cells are re-scanned often), then a group of 8 threads expands each cell, one step direction
+  (and one via target) per thread, so a warp's neighbour loads touch ~12 cache lines instead of 32.
 - Device maps per rule set are packed: `int2 (owner, padNet)` and `uint32 usage | history << 16`
   (history in 1/1024 fixed point); usage edits are scattered incrementally, history changes recopy.
-- A round is bound by one SM's scattered-memory throughput (~25k cycles for ~270 expansions on 2
-  layers), so the speed-up comes from batches; on dense boards batches average only 1.1-1.4 nets.
+- A round is bound by one SM's scattered-memory throughput (~20k cycles for ~250 expansions on 2
+  layers, ~30k on 6-8 layers), so the speed-up comes from batches; on dense boards batches average
+  only 1.1-1.4 nets.
 - Diagnostics: `AUTOROUTER_CUDA_STATS=1` prints rounds, launches and cycles; `AUTOROUTER_CUDA_SLOTS`
   caps concurrent searches; `AUTOROUTER_BATCH_SEPARATION` (mm, negative = ignore overlap) is an
   experiment knob for negotiated batches.

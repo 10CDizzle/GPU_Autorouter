@@ -12,7 +12,9 @@
 #include "gui/AutorouterDialog.h"
 #include "core/AutorouterCore.h"
 #include "core/PcbData.h"
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <vector>
 
 enum
@@ -22,7 +24,8 @@ enum
     ID_Autorouter,
     ID_ZoomToArea,
     ID_LayerVisibilityChanged,
-    ID_ZoomAreaComplete
+    ID_ZoomAreaComplete,
+    ID_CancelRouting
 };
 
 // Define a new application type, derived from wxApp
@@ -51,6 +54,12 @@ private:
     bool m_isNightMode;
     RoutingSettings m_routingSettings; // last settings used, offered again next time
 
+    // Routing runs on a worker thread against a copy of the board; the copy
+    // replaces the shown board when it finishes (unless cancelled).
+    std::thread m_worker;
+    std::atomic<bool> m_cancelRouting{false};
+    bool m_routing = false;
+
     // Path for the current session file
     wxString m_sessionFilePath;
     wxMenuItem* m_saveMenuItem;
@@ -71,9 +80,16 @@ private:
     void OnZoomToArea(wxCommandEvent& event);
     void OnLayerVisibilityChanged(wxCommandEvent& event);
     void OnAbout(wxCommandEvent& event);
+    void OnCancelRouting(wxCommandEvent& event);
+    void OnClose(wxCloseEvent& event);
+    void OnRoutingDone(std::shared_ptr<PcbData> routed, const RoutingResult& result);
+    /** Enables the commands that must wait while routing runs. */
+    void UpdateRoutingCommands();
 
 public:
     void SetNightMode(bool nightMode);
+    /** Loads a .kicad_pcb and shows it; reports errors in a message box. */
+    bool OpenBoard(const wxString& path);
 };
 
 // The macro that creates the application's main() function.
@@ -88,6 +104,7 @@ bool MyApp::OnInit()
     wxCmdLineParser parser(argc, argv);
     parser.AddSwitch("t", "test-mode", "Run in command-line test mode");
     parser.AddOption("p", "pcb", "Path to KiCad PCB file for testing", wxCMD_LINE_VAL_STRING);
+    parser.AddParam("board.kicad_pcb", wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL);
     parser.Parse(false);
 
     if (parser.Found("t"))
@@ -112,6 +129,7 @@ bool MyApp::OnInit()
     // }
 
     frame->Show(true);
+    if (parser.GetParamCount() > 0) frame->OpenBoard(parser.GetParam(0));
     return true;
 }
 
@@ -148,7 +166,7 @@ bool MyApp::RunHeadlessTest(const wxString& pcbFile)
 
 // MyFrame constructor
 MyFrame::MyFrame()
-    : wxFrame(NULL, wxID_ANY, "PCB Autorouter GUI Test")
+    : wxFrame(NULL, wxID_ANY, "GPU Autorouter")
 {
     m_core = std::make_unique<AutorouterCore>();
     m_isNightMode = false; // Default to light mode
@@ -172,6 +190,7 @@ MyFrame::MyFrame()
 
     wxMenu* menuTools = new wxMenu;
     menuTools->Append(ID_Autorouter, "&Autorouter...\tCtrl-Alt-R");
+    menuTools->Append(ID_CancelRouting, "&Cancel Routing\tCtrl-.");
 
     wxMenuBar *menuBar = new wxMenuBar;
     menuBar->Append(menuFile, "&File");
@@ -188,6 +207,9 @@ MyFrame::MyFrame()
     m_toolBar->AddTool(wxID_ZOOM_FIT, "Zoom To Fit", wxArtProvider::GetBitmap(wxART_FULL_SCREEN, wxART_TOOLBAR), "Zoom To Fit");
     m_toolBar->AddSeparator();
     m_toolBar->AddTool(ID_ZoomToArea, "Zoom To Area", wxArtProvider::GetBitmap(wxART_FIND, wxART_TOOLBAR), "Zoom To Area", wxITEM_CHECK);
+    m_toolBar->AddSeparator();
+    m_toolBar->AddTool(ID_Autorouter, "Route", wxArtProvider::GetBitmap(wxART_GO_FORWARD, wxART_TOOLBAR), "Autoroute...");
+    m_toolBar->AddTool(ID_CancelRouting, "Cancel", wxArtProvider::GetBitmap(wxART_CROSS_MARK, wxART_TOOLBAR), "Cancel routing");
     m_toolBar->Realize();
 
 
@@ -226,6 +248,8 @@ MyFrame::MyFrame()
     Bind(wxEVT_MENU, &MyFrame::OnSaveAs, this, wxID_SAVEAS);
     Bind(wxEVT_MENU, &MyFrame::OnToggleNightMode, this, ID_ToggleNightMode);
     Bind(wxEVT_MENU, &MyFrame::OnAutorouter, this, ID_Autorouter);
+    Bind(wxEVT_MENU, &MyFrame::OnCancelRouting, this, ID_CancelRouting);
+    Bind(wxEVT_CLOSE_WINDOW, &MyFrame::OnClose, this);
     Bind(wxEVT_TOOL, &MyFrame::OnZoomIn, this, wxID_ZOOM_IN);
     Bind(wxEVT_TOOL, &MyFrame::OnZoomOut, this, wxID_ZOOM_OUT);
     Bind(wxEVT_TOOL, &MyFrame::OnZoomToFit, this, wxID_ZOOM_FIT);
@@ -234,6 +258,18 @@ MyFrame::MyFrame()
     Bind(EVT_ZOOM_AREA_COMPLETE, [this](wxCommandEvent&) { m_toolBar->ToggleTool(ID_ZoomToArea, false); });
     Bind(wxEVT_MENU, &MyFrame::OnAbout, this, wxID_ABOUT);
     Bind(wxEVT_MENU, &MyFrame::OnExit, this, wxID_EXIT);
+    UpdateRoutingCommands();
+}
+
+void MyFrame::UpdateRoutingCommands()
+{
+    wxMenuBar* bar = GetMenuBar();
+    for (int id : {static_cast<int>(wxID_OPEN), static_cast<int>(ID_OpenRoutingSession), static_cast<int>(ID_Autorouter)}) {
+        if (bar->FindItem(id)) bar->Enable(id, !m_routing);
+        m_toolBar->EnableTool(id, !m_routing);
+    }
+    bar->Enable(ID_CancelRouting, m_routing);
+    m_toolBar->EnableTool(ID_CancelRouting, m_routing);
 }
 
 void MyFrame::OnOpenKicad(wxCommandEvent& event)
@@ -244,28 +280,34 @@ void MyFrame::OnOpenKicad(wxCommandEvent& event)
 
     if (openFileDialog.ShowModal() == wxID_CANCEL)
         return; // The user cancelled
+    OpenBoard(openFileDialog.GetPath());
+}
 
-    if (!m_core->loadPcbFile(openFileDialog.GetPath().utf8_string()))
+bool MyFrame::OpenBoard(const wxString& path)
+{
+    if (!m_core->loadPcbFile(path.utf8_string()))
     {
         wxMessageBox(wxString::FromUTF8(m_core->getLastError()), "Could not open PCB", wxOK | wxICON_ERROR, this);
-        return;
+        return false;
     }
 
+    // Layer colours first: the canvas draws only layers it knows.
+    auto layerNames = PcbCanvas::GetDisplayLayerNames(*m_core->getPcbData());
+    m_layerPanel->PopulateLayers(layerNames);
+    m_canvas->GetLayerColors().PopulateFromLayers(layerNames);
     m_canvas->SetPcbData(m_core->getPcbData().get());
     m_canvas->ZoomToFit();
     // Start from the board's own design rules.
     m_routingSettings = AutorouterCore::DefaultSettingsFor(*m_core->getPcbData());
 
-    // Populate the layer control panel
-    auto layerNames = PcbCanvas::GetDisplayLayerNames(*m_core->getPcbData());
-    m_layerPanel->PopulateLayers(layerNames);
-    m_canvas->GetLayerColors().PopulateFromLayers(layerNames);
-
     // A new design is loaded, so any previous session file path is invalid
     m_sessionFilePath.clear();
     m_saveMenuItem->Enable(true);
     m_saveAsMenuItem->Enable(true);
-    SetTitle(wxString::Format("PCB Autorouter - %s", openFileDialog.GetPath()));
+    SetTitle(wxString::Format("GPU Autorouter - %s", path));
+    SetStatusText(wxString::Format("%zu routable nets. Click copper to highlight its net; Tools > Autorouter to route.",
+                                   m_core->getPcbData()->GetRoutableNetCodes().size()), 0);
+    return true;
 }
 
 void MyFrame::OnOpenRoutingSession(wxCommandEvent& event)
@@ -373,13 +415,59 @@ void MyFrame::OnAutorouter(wxCommandEvent& event)
         }
         m_routingSettings = dlg.GetSettings();
 
-        // TODO(gui): run on a worker thread with progress and cancel (planned GUI step).
-        wxBusyCursor busy;
-        SetStatusText("Routing...", 0);
-        RoutingResult result = m_core->Route(m_routingSettings, selectedCodes);
-        SetStatusText(wxString::Format("%s (%.1f s)", wxString::FromUTF8(result.message), result.time_ms / 1000.0), 0);
-        m_canvas->SetPcbData(board.get());
+        // Route a copy on a worker thread; the UI stays live. Progress and the
+        // result come back to the UI thread through CallAfter.
+        auto copy = std::make_shared<PcbData>(*board);
+        RoutingSettings settings = m_routingSettings;
+        settings.progress_callback = [this](const std::string& msg) {
+            CallAfter([this, msg] { SetStatusText(wxString::FromUTF8(msg), 0); });
+        };
+        settings.cancel_requested = [this] { return m_cancelRouting.load(); };
+        m_cancelRouting = false;
+        m_routing = true;
+        UpdateRoutingCommands();
+        SetStatusText(wxString::Format("Routing %zu nets...", selectedCodes.size()), 0);
+        m_worker = std::thread([this, copy, settings, selectedCodes] {
+            AutorouterCore core;
+            core.setPcbData(copy);
+            const RoutingResult result = core.Route(settings, selectedCodes);
+            CallAfter([this, copy, result] { OnRoutingDone(copy, result); });
+        });
     }
+}
+
+void MyFrame::OnRoutingDone(std::shared_ptr<PcbData> routed, const RoutingResult& result)
+{
+    if (m_worker.joinable()) m_worker.join();
+    m_routing = false;
+    UpdateRoutingCommands();
+    if (m_cancelRouting) {
+        SetStatusText("Routing cancelled; the board is unchanged.", 0);
+        return;
+    }
+    m_core->setPcbData(routed);
+    m_canvas->SetPcbData(m_core->getPcbData().get());
+    m_canvas->SetRatsnestNets(result.failed_nets);
+    SetStatusText(wxString::Format("%s (%.1f s)%s", wxString::FromUTF8(result.message), result.time_ms / 1000.0,
+                                   result.failed_nets.empty() ? "" : " Dashed lines: unrouted connections."),
+                  0);
+}
+
+void MyFrame::OnCancelRouting(wxCommandEvent&)
+{
+    if (!m_routing) return;
+    m_cancelRouting = true;
+    SetStatusText("Cancelling...", 0);
+}
+
+void MyFrame::OnClose(wxCloseEvent& event)
+{
+    // The worker reports progress to this frame: stop it before the frame goes.
+    if (m_worker.joinable()) {
+        m_cancelRouting = true;
+        m_worker.join();
+    }
+    event.Skip();
 }
 
 void MyFrame::OnZoomIn(wxCommandEvent& event)

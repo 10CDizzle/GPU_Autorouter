@@ -133,3 +133,15 @@ TEST_CASE("Pad: shape, rotation and inflation", "[core][geometry][pad]")
         }
     }
 }
+
+TEST_CASE("Geometry: spanning tree edges join every point with the shortest total", "[core][geometry]")
+{
+    CHECK(SpanningTreeEdges({}).empty());
+    CHECK(SpanningTreeEdges({{1, 1}}).empty());
+    // Four corners of a 2 x 1 rectangle: the tree uses both short sides and one long side.
+    const auto edges = SpanningTreeEdges({{0, 0}, {2, 0}, {0, 1}, {2, 1}});
+    REQUIRE(edges.size() == 3);
+    double total = 0.0;
+    for (const auto& [a, b] : edges) total += Distance(a, b);
+    CHECK(total == Approx(4.0));
+}

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 constexpr double kPi = 3.14159265358979323846;
@@ -117,5 +118,11 @@ std::vector<Vec2> TessellateArc3(Vec2 start, Vec2 mid, Vec2 end);
 
 /** Closed polygon approximating a full circle (first point not repeated). */
 std::vector<Vec2> TessellateCircle(Vec2 center, double radius);
+
+/**
+ * Edges of a minimum spanning tree over the points (Prim, O(n^2)): how a
+ * ratsnest joins the pads of an unrouted net.
+ */
+std::vector<std::pair<Vec2, Vec2>> SpanningTreeEdges(const std::vector<Vec2>& points);
 
 #endif // CORE_GEOMETRY_H

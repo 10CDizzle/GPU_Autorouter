@@ -10,6 +10,8 @@ LayerColors::LayerColors() {
     m_layerInfo["In2.Cu"]     = {{wxColour(0, 128, 0),     wxColour(40, 110, 40)}, true};
     m_layerInfo["In3.Cu"]     = {{wxColour(128, 0, 160),   wxColour(150, 60, 180)}, true};
     m_layerInfo["In4.Cu"]     = {{wxColour(0, 140, 140),   wxColour(40, 150, 150)}, true};
+    m_layerInfo["In5.Cu"]     = {{wxColour(150, 110, 60),  wxColour(170, 130, 80)}, true};
+    m_layerInfo["In6.Cu"]     = {{wxColour(90, 90, 200),   wxColour(110, 110, 220)}, true};
     m_layerInfo["Edge.Cuts"]  = {{wxColour(255, 255, 0),   wxColour(220, 220, 80)}, true};
     m_layerInfo["Via"]        = {{wxColour(128, 128, 128), wxColour(150, 150, 150)}, true};
     m_layerInfo["Hole"]       = {{wxColour(100, 100, 100), wxColour(190, 190, 190)}, true};

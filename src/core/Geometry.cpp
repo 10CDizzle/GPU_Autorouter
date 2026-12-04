@@ -129,3 +129,28 @@ std::vector<Vec2> TessellateCircle(Vec2 center, double radius)
     pts.pop_back(); // closed implicitly
     return pts;
 }
+
+std::vector<std::pair<Vec2, Vec2>> SpanningTreeEdges(const std::vector<Vec2>& pts)
+{
+    std::vector<std::pair<Vec2, Vec2>> edges;
+    const size_t n = pts.size();
+    if (n < 2) return edges;
+    std::vector<char> in(n, 0);
+    std::vector<double> best(n, std::numeric_limits<double>::infinity());
+    std::vector<size_t> from(n, 0);
+    in[0] = 1;
+    for (size_t i = 1; i < n; ++i) { best[i] = Distance(pts[0], pts[i]); from[i] = 0; }
+    for (size_t k = 1; k < n; ++k) {
+        size_t next = n;
+        for (size_t i = 0; i < n; ++i) {
+            if (!in[i] && (next == n || best[i] < best[next])) next = i;
+        }
+        in[next] = 1;
+        edges.emplace_back(pts[from[next]], pts[next]);
+        for (size_t i = 0; i < n; ++i) {
+            const double d = Distance(pts[next], pts[i]);
+            if (!in[i] && d < best[i]) { best[i] = d; from[i] = next; }
+        }
+    }
+    return edges;
+}
