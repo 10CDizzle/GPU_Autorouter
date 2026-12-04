@@ -179,8 +179,12 @@ int main(int argc, char** argv)
               << Fmt("%.0f ms in search (%.0f ms in failed ones), %.0f ms keep-out bookkeeping", st.search_ms,
                      st.failed_search_ms, st.halo_ms)
               << "\n"
+              << "Batches: " << st.nets_routed << " nets routed in " << st.net_batches << " batches"
+              << Fmt(" (%.2f per batch), ", st.net_batches ? double(st.nets_routed) / st.net_batches : 0.0)
+              << st.batch_rejections << " nets sent back to route again\n"
               << "Nodes:   " << st.expansions << " expansions (" << st.failed_expansions << " in failed searches)"
-              << Fmt(", %.1f M/s", st.search_ms > 0 ? st.expansions / st.search_ms / 1000.0 : 0.0) << "\n";
+              << Fmt(", %.1f M/s", st.search_ms > 0 ? st.expansions / st.search_ms / 1000.0 : 0.0)
+              << "; critical path " << st.critical_expansions << " (largest search per step)\n";
 
     SvgOptions after;
     after.title = name + " - autorouted";

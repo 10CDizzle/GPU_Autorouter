@@ -32,9 +32,9 @@ RTX 4090, Release build. GPU ranges reflect run-to-run variation (see the
 | StickHub | 45 | 45, 0.3 s | 45, 0.3 s |
 | Thermal_Camera | 49 | 49, 0.8 s | 49, 0.5 s |
 | pic_programmer | 34 | 34, 0.6 s | 34, 0.6 s |
-| interf_u | 110 | 110 (104-110 across settings), 18-33 s | 103-108, 6-10 s |
-| A64-OlinuXino | 411 | 391, ~130 s | 383-392, ~25 s |
-| RoyalBlue54L-Feather | 69 | 48, ~27 s | 47-50, ~5 s |
+| interf_u | 110 | 110 (104-110 across settings), 18-33 s | 100-109, 6-10 s |
+| A64-OlinuXino | 411 | 391, ~130 s | 378-392, ~22-25 s |
+| RoyalBlue54L-Feather | 69 | 48, ~27 s | 44-51, ~5 s |
 | unroutable (hand-made) | 3 | 2 (by design) | 2 |
 
 Every result: zero clearance violations, every routed net connected.
@@ -82,12 +82,18 @@ Roughly in order of value:
 2. ~~**Write results back**~~ - done: File > Save Routed Board As..., `RouteBoard --save-board`.
    Next: run KiCad's DRC (`kicad-cli pcb drc`) on the saved sample boards, and offer to keep a
    failed net's original routing.
-3. **Bigger safe GPU batches.** On dense boards batches average 1.1-1.4 nets because most nets'
-   areas overlap. Finer conflict detection (e.g. by actual search region) could raise that safely.
+3. ~~**Bigger safe GPU batches**~~ - investigated: no speed-up. Validated batches (overlapping
+   nets, checked exactly against a one-by-one route) and clusters for big nets both work, and
+   made batches bigger or steps fewer (60% fewer on A64), but the critical path fell only 2-5%:
+   the time is in a few long searches in the late, congested passes. Both are off by default
+   (see the [GPU page](3-gpu-acceleration.md#are-bigger-batches-worth-it-measured-no)); the lever
+   moved to item 7.
 4. **Keep pre-routed copper** of the nets being routed, and route around it.
 5. **Blind/buried vias** for boards that allow them.
 6. **Linux build** and continuous integration running the fast suite and the CPU `[slow]` suite.
-7. **Router quality:** better net ordering, pin swapping, length-aware costs for high-speed nets.
+7. **Router quality and search cost:** better net ordering, pin swapping, length-aware costs for
+   high-speed nets. A gentler congestion-cost schedule (late-pass searches flood the board) is now
+   also the main lever for GPU speed.
 
 ## Open questions
 

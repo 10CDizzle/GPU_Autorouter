@@ -80,6 +80,24 @@ struct RoutingSettings {
      */
     SearchBackend search_backend = SearchBackend::Auto;
 
+    /**
+     * Experiments for back ends that run several searches at once (the GPU);
+     * both are correct, neither was faster on the sample boards, so both are
+     * off. Environment overrides: AUTOROUTER_CLUSTERS=N, AUTOROUTER_BATCH_VALIDATE=1.
+     *
+     * cluster_min_groups: nets with at least this many pads (pad groups)
+     * grow in ~sqrt(n) clusters at once, which then merge (0 = off). 60%
+     * fewer search steps on A64, but the removed steps were short ones, and
+     * StickHub routed a net fewer.
+     *
+     * validate_batches: batches may hold nets that overlap; afterwards each
+     * net's paths are checked against what routing one net after the other
+     * would have given, and nets that fail are routed again. Batches grew
+     * from 2.0 to 3.4 nets, but a step lasts as long as its longest search.
+     */
+    int cluster_min_groups = 0;
+    bool validate_batches = false;
+
     /** Copper layers the router may use (bit i = layer i). */
     LayerMask allowed_layers = ~LayerMask(0);
 
@@ -108,8 +126,12 @@ struct RoutingStats {
     double halo_ms = 0.0;        // claiming and releasing keep-outs
     long long searches = 0;
     long long search_batches = 0; // PathSearch::FindPaths calls (searches / batches = average batch)
+    long long net_batches = 0;      // batches of nets routed together (nets routed / batches = average batch)
+    long long nets_routed = 0;      // nets routed in those batches, counting reroutes
+    long long batch_rejections = 0; // nets sent back because a net of their batch reached their path
     long long failed_searches = 0;
     long long expansions = 0;        // node expansions in all searches
+    long long critical_expansions = 0; // per search step, its largest search's expansions, summed (parallel time)
     long long failed_expansions = 0; // ...of which in searches that found no path
     double failed_search_ms = 0.0;
     long long strict_failed_searches = 0; // failed searches in the final strict pass

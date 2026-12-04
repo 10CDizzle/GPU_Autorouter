@@ -203,6 +203,10 @@ only hold nets whose search windows plus keep-outs cannot touch, so batching can
 clearance violation. On the CPU the batch size is 1, which is exactly the classic sequential
 algorithm.
 
+Batches on dense boards are small, about two nets. Making them bigger was tried two ways and
+measured: it didn't make routing faster, because the time is in a few long searches. See
+[GPU acceleration](3-gpu-acceleration.md#are-bigger-batches-worth-it-measured-no).
+
 ## Where the time goes
 
 Profiling (the router reports its own statistics) shows more than 99% of the time is in path

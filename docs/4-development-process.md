@@ -101,9 +101,21 @@ the GPU's slightly lower single-run number was within that range, not a quality 
 Negative results are recorded where the next person will look: in the code, next to the switch
 that turns the idea back on, with the numbers. Examples are preferred layer directions (more vias,
 lower completion), overlapping GPU batches (negotiation stops converging), several pads per net
-per step (no faster), and copper pours as fixed obstacles or with a crossing cost (both lower
-completion; see the case study below). Rejected ideas stay available as experiment switches; they don't clutter the
+per step (no faster), validated batches of overlapping nets (bigger batches, no faster), and
+copper pours as fixed obstacles or with a crossing cost (both lower completion; see the case study
+below). Rejected ideas stay available as experiment switches; they don't clutter the
 default path.
+
+Bigger GPU batches are a second example. The roadmap said batches were small and that bigger safe
+batches were the next lever. An exact validation scheme made them bigger, and nothing got faster.
+Counting search steps showed that half of A64's came from a few nets with hundreds of pads, routed
+one pad per step, so those nets were grown in clusters: 60% fewer steps. A first comparison said
+that was 15% faster; four runs of each, plus a noise-free measure (the critical path of
+expansions), said 2%, because the steps removed were short ones. Clusters also cost StickHub a
+net. The time is in a few long searches in the congested late passes, which no batching can
+shorten, so the next lever is search cost (roadmap item 7). Both mechanisms stay in the code as
+tested experiments, off by default. The lesson repeated: one run of a chaotic, noisy system can
+show a gain that isn't there.
 
 ### 8. Make it visible
 

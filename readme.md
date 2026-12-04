@@ -37,9 +37,9 @@ vary slightly from one run to the next ([why](docs/3-gpu-acceleration.md#results
 | StickHub (USB hub, fine pitch) | 2 | 45 | 45 / 45 | 0.3 s | 0.3 s |
 | Thermal_Camera (dense SMD) | 2 | 49 | 49 / 49 | 0.8 s | 0.5 s |
 | pic_programmer (through-hole) | 2 | 34 | 34 / 34 | 0.6 s | 0.6 s |
-| interf_u | 2 | 110 | 110 / 103-108 | 18-33 s | **6-10 s** |
-| A64-OlinuXino (Linux computer, BGA) | 6 | 411 | 391 / 383-392 | ~130 s | **~25 s** |
-| RoyalBlue54L-Feather | 8 | 69 | 48 / 47-50 | ~27 s | **~5 s** |
+| interf_u | 2 | 110 | 110 / 100-109 | 18-33 s | **6-10 s** |
+| A64-OlinuXino (Linux computer, BGA) | 6 | 411 | 391 / 378-392 | ~130 s | **~22-25 s** |
+| RoyalBlue54L-Feather | 8 | 69 | 48 / 44-51 | ~27 s | **~5 s** |
 
 On the large boards the GPU is **4-6x faster** than the CPU, at the same completion level. Every
 result has zero clearance violations and every net reported as routed is fully connected.

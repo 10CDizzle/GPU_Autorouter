@@ -70,6 +70,16 @@ private:
         std::vector<std::vector<uint32_t>> halo;      // per rule set: cells counted in m_usage[k]
         std::vector<std::vector<uint32_t>> viaHalo;   // per rule set: cells counted in m_viaUsage[k]
         bool complete = false;
+        // Batch selection: coarse tiles around its route (or its pads' spanning tree).
+        std::vector<uint32_t> footprint;
+        bool footprintStale = true;
+        bool solo = false; // route alone next: it was first in a batch and still sent back
+    };
+    /** A net's routing before a batch rips it up, to restore if the batch sends it back. */
+    struct SavedRoute {
+        std::vector<std::vector<uint32_t>> paths, corridors, halo, viaHalo;
+        std::vector<EscapeStub> usedStubs;
+        bool complete = false;
     };
 
     void PrepareJobs(const std::vector<int>& netCodes);
@@ -90,9 +100,32 @@ private:
         SearchCosts costs;                     // the net's costs (no window)
         std::vector<size_t> targets;           // pads searched for in this step, nearest first
         std::vector<SearchCosts> targetCosts;  // their costs (strict: with a window)
+        std::vector<const std::vector<uint32_t>*> targetFrom, targetTo; // their search sources and goals
+        // Big nets with spare search slots: the pads are split into clusters
+        // that grow trees of their own at the same time (one search each per
+        // step), then the clusters are joined to the root's one by one.
+        // In between, clusters may merge in rounds (each with its nearest).
+        enum class Phase { Tree, Clusters, Merge, Join } phase = Phase::Tree;
+        std::vector<int> unitOf;                     // per group: its cluster / unit (-1: in `tree`)
+        std::vector<std::vector<uint32_t>> unitTree; // per cluster / unit: its copper and pads
+        std::vector<std::vector<size_t>> unitGroups; // per cluster / unit: its groups
+        std::vector<char> unitDone;                  // Clusters: grown; Merge: stuck; Join: joined or failed
+        std::vector<int> unitParent;                 // Merge: union-find over clusters
+        std::vector<int> targetUnit;                 // per target: its cluster / unit
+        std::vector<int> targetPeer;                 // Merge: per target, the cluster searched for
     };
-    /** Starts routing a net (dropping its old paths). False if there is nothing to search. */
-    bool BeginNet(NetSearch& state, NetJob& job, bool strict);
+    int FindUnit(NetSearch& state, int c) const;
+    /**
+     * Starts routing a net (dropping its old paths). `slots`: searches the net
+     * may run per step. False if there is nothing to search.
+     */
+    bool BeginNet(NetSearch& state, NetJob& job, bool strict, size_t slots);
+    /** Splits a big net's groups into clusters (k-means on their pads). */
+    void BeginClusters(NetSearch& state, size_t clusters);
+    /** Clusters grown: from here on, join them (and pads they could not reach) to the root's tree. */
+    void BeginJoin(NetSearch& state);
+    /** A target's search costs: strict searches get a window around `next` and the nearest of `from`. */
+    SearchCosts TargetCosts(const NetSearch& state, size_t next, const std::vector<size_t>& from) const;
     /**
      * Picks up to `width` pads to search for next (nearest to the connected
      * ones first) and sets up their searches. False when the net is finished.
@@ -143,10 +176,30 @@ private:
     /**
      * Takes up to the back end's batch size of nets from the front of
      * `pending` whose areas do not overlap (strict: whose search windows plus
-     * keep-outs cannot touch, so they cannot affect each other at all).
+     * keep-outs cannot touch). Experiment (AUTOROUTER_BATCH_VALIDATE=1):
+     * validated batches, of nets whose footprints (coarse tiles around their
+     * current route, or their pads' spanning tree) do not touch; SettleBatch
+     * then checks them exactly. Measured no faster, so off.
      */
-    std::vector<NetJob*> TakeBatch(std::vector<NetJob*>& pending, bool strict) const;
+    std::vector<NetJob*> TakeBatch(std::vector<NetJob*>& pending, bool strict);
     BBox BatchArea(const NetJob& job, bool strict) const;
+    void UpdateFootprint(NetJob& job, bool strict);
+    /** Rips up the batch's nets (and regroups pour nets), returning their old routing. */
+    std::vector<SavedRoute> RipUpBatch(const std::vector<NetJob*>& batch, bool regroup);
+    /**
+     * Claims the keep-outs of a routed batch in order. With validated batches
+     * each net's paths are checked against what it would have seen routed
+     * alone at its turn: the new keep-outs of the nets accepted before it and
+     * the old ones of the rest. Where those reach a cell its paths use, the net
+     * gets its old routing back and is returned, to be routed again. The others
+     * are exactly as if routed one after the other.
+     */
+    std::vector<NetJob*> SettleBatch(const std::vector<NetJob*>& batch, std::vector<SavedRoute>& saved);
+    /** The congestion a net's searches read along its paths (usage per cell, via usage per via). */
+    std::vector<uint16_t> PathCongestion(const NetJob& job) const;
+    /** Adds (+1) or removes (-1) a saved route's keep-out counts. */
+    void CountHalo(const SavedRoute& route, int delta);
+    bool ValidateBatches() const;
     void RipUp(NetJob& job);
     void ClaimHalo(NetJob& job);
     /** Cells where the net's paths sit inside another net's halo. */
@@ -173,6 +226,10 @@ private:
     std::vector<uint32_t> m_haloStamp;   // 3D dedupe while claiming
     std::vector<uint32_t> m_planarStamp; // 2D dedupe while claiming
     uint32_t m_haloGeneration = 0;
+    // Batch footprints: square tiles of m_tileCells cells.
+    int m_tileCells = 0, m_tilesX = 0, m_tilesY = 0;
+    std::vector<uint32_t> m_tileStamp;
+    uint32_t m_tileGeneration = 0;
     // Keep-out disks in cells, indexed [own rule set][other rule set]. Radii are
     // centre-to-centre distances using the larger of the two clearances.
     using Disk = std::vector<std::pair<int, int>>;

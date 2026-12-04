@@ -18,9 +18,9 @@ On an RTX 4090 against the same router on the CPU (Release build):
 
 | Board | CPU | GPU | Speed-up |
 |---|---|---|---|
-| A64-OlinuXino (6 layers, 411 nets) | ~130 s, 391 nets | ~25 s, 383-392 nets | **~5x** |
-| RoyalBlue54L-Feather (8 layers) | ~27 s, 48 nets | ~5 s, 47-50 nets | **~5.5x** |
-| interf_u (2 layers, 110 nets) | 18-33 s, 104-110 nets | 6-10 s, 103-108 nets | **~3x** |
+| A64-OlinuXino (6 layers, 411 nets) | ~130 s, 391 nets | ~22-25 s, 378-392 nets | **~5x** |
+| RoyalBlue54L-Feather (8 layers) | ~27 s, 48 nets | ~5 s, 44-51 nets | **~5.5x** |
+| interf_u (2 layers, 110 nets) | 18-33 s, 104-110 nets | 6-10 s, 100-109 nets | **~3x** |
 | small boards (9-49 nets) | 0.02-0.8 s | 0.07-0.6 s | about equal |
 
 On small boards about 70 ms of CUDA start-up evens things out. The GPU is the default whenever one is
@@ -107,6 +107,39 @@ The router therefore groups nets into **batches** (see [How it works](2-how-it-w
 
 Within a batch, each step searches for the next pad of every net in the batch, all in one GPU launch.
 
+### Are bigger batches worth it? Measured: no
+
+Batches on dense boards are small (about 2 nets, 1.2 searches per GPU launch on A64), so bigger
+batches looked like the next lever. Two ways of getting them were built, tested and measured:
+
+- **Validated batches.** Nets may overlap. Afterwards each net's paths are checked against exactly
+  what it would have seen if the nets had been routed one after the other: the new keep-outs of the
+  nets before it and the old ones of the nets after it. A search's cost only reads the cells on its
+  path, so if none of those keep-outs touch them, the path is still the cheapest (and, in the
+  strict pass, legal). A net that fails the check gets its old route back and is routed again.
+- **Clusters for big nets.** A net is connected pad by pad, one step per pad, so a ground net with
+  300 pads takes 300 steps, alone. Instead its pads are split into about &radic;n clusters
+  (k-means) that grow their own trees at the same time, then merge in rounds (each with its
+  nearest, union-find). 300 steps become about 40.
+
+Both work: zero clearance violations and every net connected in every run. On A64, clusters cut
+the search steps by 60% and validated batches raised the nets per batch from 2.0 to 3.4. Neither
+made routing faster:
+
+| A64, GPU, 4 runs each | Search steps | Critical path | Time | Nets routed |
+|---|---|---|---|---|
+| Default | 13,134 | 848 M | 23.6 s | 386.0 |
+| Clusters (nets of 8+ pads) | 5,567 | 833 M | 21.9 s | 385.0 |
+
+The *critical path* is the expansions of the largest search in each step, summed; it tracks GPU
+time without the ±20% wall-clock noise of this machine. It hardly moved because the steps that
+disappeared were short, local searches. Adding validated batches on top (a separate series) left
+the critical path within a few percent as well. The time is in long searches: nets with fewer than 8 pads
+take about 70% of it, and in the late negotiation passes a step averages ~25 ms with a single
+search that floods much of the board. No batching can shorten that. On interf_u validated
+batches were slower, and clusters cost StickHub a net in most runs. Both are off by default and
+available as experiments (`RoutingSettings::validate_batches`, `cluster_min_groups`).
+
 ## Results vary a little from run to run
 
 Two GPU threads can offer the same cell exactly the same cost at the same moment; which one wins
@@ -127,6 +160,7 @@ retried blindly.
 |---|---|
 | **Let overlapping nets share a batch** (far bigger batches) | 3x faster on interf_u, but completion fell from ~106 to 96/110. Nets that can't see each other keep fleeing into the same free space, so negotiation stops converging. Kept as an experiment knob only. |
 | **Search for several pads of one net per step** (more parallelism for big nets) | No faster and slightly worse completion on all three large boards. A launch lasts as long as its longest search, and the extra searches go to farther pads, so they are the long ones. Off by default. |
+| **Validated batches and clusters** (bigger batches, fewer steps) | Correct, but no faster; see above. Off by default. |
 | **A narrower band** (12-16 pitches instead of 32) | Faster over the first 2-3 passes, but slower over full runs, whose later passes spread costs wider. |
 | **Issuing every memory read up front** (latency hiding) | Barely helped. Measuring cycles per round showed the kernel was limited by memory *throughput*, not latency, which led to the 8-threads-per-cell layout instead. |
 
@@ -134,8 +168,11 @@ retried blindly.
 
 - A round costs about 20,000-30,000 GPU cycles for about 250-450 expansions. The kernel is limited
   by one SM's scattered memory throughput.
-- On dense boards, batches average only 1.1-1.4 nets, because most nets' areas overlap. Larger safe
-  batches would be the next big lever.
+- **The time is in long searches, not in the number of steps** (see above). Cheaper searches
+  would help: a gentler congestion-cost schedule, a better heuristic, or one search spread over
+  several SMs.
+- `RouteBoard` prints the **critical path**: the expansions of the largest search in each step,
+  summed. It approximates GPU time without the machine-load noise of wall-clock timings.
 - The router's own bookkeeping (claiming and releasing halos) is still sequential on the CPU; it's
   small today, but will matter once the search gets much faster.
 
@@ -148,6 +185,9 @@ retried blindly.
 | `AUTOROUTER_CUDA_DELTA=P` | Band width in grid pitches (default 32) |
 | `AUTOROUTER_BATCH_SEPARATION=mm` | Spacing between nets in a negotiation batch (negative: ignore overlap) - experiment |
 | `AUTOROUTER_SPECULATIVE_REACH=f` | Search several pads per net per step - experiment, 0 = off |
+| `AUTOROUTER_CLUSTERS=N` | Grow nets of N+ pads in clusters - experiment (0 = off, the default) |
+| `AUTOROUTER_CLUSTER_MERGE=0` | With clusters: join them to the root's one by one instead of merging in rounds |
+| `AUTOROUTER_BATCH_VALIDATE=1` | Validated batches - experiment (`AUTOROUTER_BATCH_TILE=mm`: footprint tile size, default 2) |
 
 The test suite (`tests/CudaSearchTests.cpp`) runs the GPU search side by side with the CPU A\* on
 real board grids with random congestion. It checks that both agree on whether a path exists, that

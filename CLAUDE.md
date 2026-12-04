@@ -148,6 +148,18 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   Negotiated batches only hold nets whose terminal boxes are >= 1 mm apart (letting overlapping nets
   route blind to each other stopped negotiation converging); strict batches only hold nets whose
   windows plus the largest keep-out cannot touch, so the output stays clearance-clean.
+  Two experiments, both correct, neither faster, both off (roadmap item 3):
+  - Clusters (`RoutingSettings::cluster_min_groups`, `AUTOROUTER_CLUSTERS=N`): big nets (no pours) on
+    a back end with spare slots grow in ~sqrt(n) k-means clusters at once (`NetSearch::Phase::Clusters`),
+    merge in Boruvka rounds with union-find (`Merge`), then join leftovers to the root's tree (`Join`).
+    A64: 60% fewer steps but only ~2% less critical path; StickHub 44 instead of 45.
+  - Validated batches (`RoutingSettings::validate_batches`, `AUTOROUTER_BATCH_VALIDATE=1`): nets picked
+    by tile footprints (`UpdateFootprint`), routed with all members ripped up (`RipUpBatch` saves the
+    old routes); `SettleBatch` checks each net's path cells against what a one-by-one route would
+    have seen (earlier members' new halos + the rest's old ones; costs only read usage on path cells)
+    and restores the old route of any net that fails, to route it again (first net fails -> `solo`).
+  `RoutingStats::critical_expansions` (largest search per step, summed) is the noise-free proxy for
+  GPU time; wall-clock varies +-20% between identical runs. RouteBoard prints it and nets per batch.
 - Copper pours (`use_copper_pours`, default **off**, `RouteBoard --pours`): zones store their current fill as
   `filled_polygon` islands (`PcbZone::fills`; teardrop zones are flagged and ignored). Pours are
   *refilled*, never obstacles: other nets route through them. A pour net's pads are grouped by the
@@ -183,7 +195,7 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
 
 Status (Release, see the `[slow]` test baselines): CPU (deterministic reference): 100% on
 Thermal_Camera, ecc83, pic_programmer, StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~130 s.
-GPU (the default, RTX 4090): interf_u ~6 s vs 18-33 s, A64 ~387/411 in ~27 s, RoyalBlue ~49/69 in
+GPU (the default, RTX 4090): interf_u ~6 s vs 18-33 s, A64 ~387/411 in ~22-25 s, RoyalBlue ~49/69 in
 ~5 s; small boards are on par (~70 ms CUDA start-up). Completion is chaotic: a +-10% bend-cost change
 moves interf_u between 104 and 110 on either back end, so compare back ends over several runs or
 settings, not one. Timings are noisy under machine load. All clearance-clean and connected. Tune with
@@ -240,8 +252,9 @@ tests that compare exact results pin `SearchBackend::Cpu`. Core headers must sta
 - Device maps per rule set are packed: `int2 (owner, padNet)` and `uint32 usage | history << 16`
   (history in 1/1024 fixed point); usage edits are scattered incrementally, history changes recopy.
 - A round is bound by one SM's scattered-memory throughput (~20k cycles for ~250 expansions on 2
-  layers, ~30k on 6-8 layers), so the speed-up comes from batches; on dense boards batches average
-  only 1.1-1.4 nets.
+  layers, ~30k on 6-8 layers), so the speed-up comes from batches. On A64, nets with < 8 pads now
+  take ~70% of search time, and late passes average ~25 ms per step with one flooding search: the
+  next lever is search cost, not batch size.
 - Diagnostics: `AUTOROUTER_CUDA_STATS=1` prints rounds, launches and cycles; `AUTOROUTER_CUDA_SLOTS`
   caps concurrent searches; `AUTOROUTER_BATCH_SEPARATION` (mm, negative = ignore overlap) is an
   experiment knob for negotiated batches.

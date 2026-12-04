@@ -266,6 +266,40 @@ TEST_CASE("Route: crossing nets negotiate", "[core][routing]")
     }
 }
 
+TEST_CASE("Route: a big net grows in clusters on the GPU (experiment)", "[core][routing][cuda]")
+{
+    std::string device;
+    if (!CudaSearchAvailable(&device)) {
+        WARN("Skipped: " << device);
+        return;
+    }
+    // 36 pads of net A (6 clusters of 6) on both sides of a top-layer wall,
+    // with net B threaded between them.
+    std::string body = kWall;
+    int index = 0;
+    for (double x : {4.0, 9.0, 14.0, 26.0, 31.0, 36.0}) {
+        for (double y : {3.0, 8.0, 13.0, 18.0, 23.0, 27.0}) body += SmdPad("A" + std::to_string(++index), x, y, 1);
+    }
+    body += SmdPad("B1", 6.5, 5.5, 2) + SmdPad("B2", 33.5, 20.5, 2) + SmdPad("B3", 11.5, 25, 2);
+
+    RoutingResult results[2];
+    for (SearchBackend backend : {SearchBackend::Cpu, SearchBackend::Cuda}) {
+        AutorouterCore core;
+        core.setPcbData(MakeBoard(body));
+        RoutingSettings settings;
+        settings.search_backend = backend;
+        settings.cluster_min_groups = 8; // the GPU grows net A in clusters; the CPU never does
+        RoutingResult result = core.Route(settings, {1, 2});
+        INFO((backend == SearchBackend::Cpu ? "CPU" : "GPU"));
+        CheckResult(*core.getPcbData(), result, 2, settings);
+        CHECK(result.success);
+        CheckConnected(*core.getPcbData(), {1, 2}, result);
+        results[backend == SearchBackend::Cpu ? 0 : 1] = result;
+    }
+    // Growing apart and joining costs a little copper, not a lot.
+    CHECK(results[1].total_track_length < 1.3 * results[0].total_track_length);
+}
+
 TEST_CASE("Route: nets use their net class rules", "[core][routing]")
 {
     auto board = MakeBoard(SmdPad("A1", 5, 10, 1) + SmdPad("A2", 35, 10, 1) + SmdPad("B1", 5, 20, 2) +
@@ -419,6 +453,31 @@ TEST_CASE("Route: Thermal_Camera, all nets", "[core][routing][boards]")
     CHECK(result.nets_routed == result.nets_total);
 }
 
+TEST_CASE("Route: GPU batching experiments stay clean (Thermal_Camera)", "[core][routing][boards][cuda]")
+{
+    std::string device;
+    if (!CudaSearchAvailable(&device)) {
+        WARN("Skipped: " << device);
+        return;
+    }
+    auto cached = LoadBoardCached(PcbFilePath("high_density_smd/Thermal_Camera.kicad_pcb"));
+    REQUIRE(cached != nullptr);
+    for (int variant = 0; variant < 2; ++variant) {
+        AutorouterCore core;
+        core.setPcbData(std::make_shared<PcbData>(*cached));
+        const std::vector<int> nets = core.getPcbData()->GetRoutableNetCodes();
+        RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+        settings.search_backend = SearchBackend::Cuda;
+        settings.validate_batches = variant == 0;
+        settings.cluster_min_groups = variant == 1 ? 8 : 0;
+        INFO((variant == 0 ? "validated batches" : "clusters"));
+        RoutingResult result = core.Route(settings, nets);
+        CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
+        CheckConnected(*core.getPcbData(), nets, result, &settings);
+        CHECK(result.nets_routed == result.nets_total);
+    }
+}
+
 namespace {
 /** Routes all routable nets of a sample board with its own rules and checks the result. */
 RoutingResult RouteSampleBoard(const std::string& relative, AutorouterCore& core)
@@ -520,11 +579,11 @@ TEST_CASE("Route: every sample board on the GPU", "[.][slow][routing][boards][cu
     }
     // GPU runs differ from run to run (atomics decide ties), and negotiation
     // amplifies that: these floors sit below the spread seen over many runs
-    // (interf_u 103-108, A64 383-388, RoyalBlue 49-50 at the time).
+    // (interf_u 100-109, A64 378-392, RoyalBlue 44-51 over ~30 runs each, December 2026).
     RouteEverySampleBoard(SearchBackend::Cuda, {
-        {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 378}, {"ecc83-pp", 9},
-        {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 100},
-        {"RoyalBlue54L-Feather", 46}, {"unroutable", 2},       {"no_nets", 0},
+        {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 372}, {"ecc83-pp", 9},
+        {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 96},
+        {"RoyalBlue54L-Feather", 42}, {"unroutable", 2},       {"no_nets", 0},
         {"empty_board", 0},
     });
 }

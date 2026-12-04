@@ -123,11 +123,13 @@ Result:  Routed 104 of 110 nets: 4435.6 mm of track, 105 vias, 15 passes. (94.5%
 Check:   0 clearance violations, 0 pad-entry exceptions, 0 routed nets not connected
 Phases:  grid 149 ms, prepare 10 ms, negotiate 6142 ms, strict 161 ms, emit 0 ms
 Search:  1606 searches in 1245 batches (27 failed, 27 of them strict in 96 ms; ...), 5829 ms in search ...
-Nodes:   182008558 expansions (2879773 in failed searches), 31.2 M/s
+Batches: 532 nets routed in 214 batches (2.49 per batch), 0 nets sent back to route again
+Nodes:   182008558 expansions (2879773 in failed searches), 31.2 M/s; critical path 161704235 (largest search per step)
 ```
 
 The lines are: what was read (sizes, items, nets, rules and where the rules came from), the routing
-result, the independent check, where the time went, and the search effort.
+result, the independent check, where the time went, how nets were batched, and the search effort.
+The critical path (largest search per step, summed) tracks GPU time without wall-clock noise.
 
 | Option | Meaning |
 |---|---|
@@ -182,6 +184,9 @@ automatically. Then add its baseline to the `[slow]` test in `tests/RoutingTests
 | `AUTOROUTER_CUDA_DELTA=P` | GPU band width in grid pitches (default 32) |
 | `AUTOROUTER_BATCH_SEPARATION=mm` | experiment: spacing between nets in a batch (negative = ignore overlap) |
 | `AUTOROUTER_SPECULATIVE_REACH=f` | experiment: search several pads per net per step (0 = off) |
+| `AUTOROUTER_CLUSTERS=N` | experiment: grow nets of N+ pads in clusters on the GPU (0 = off) |
+| `AUTOROUTER_CLUSTER_MERGE=0` | with clusters: join them one by one instead of in rounds |
+| `AUTOROUTER_BATCH_VALIDATE=1` | experiment: validated batches of overlapping nets (`AUTOROUTER_BATCH_TILE=mm`, default 2) |
 | `AUTOROUTER_POUR_COST=h` | experiment: extra cost for crossing a pour (it lowered completion) |
 | `AUTOROUTER_POUR_DEBUG=1` | print the pads a split pour net leaves isolated |
 
