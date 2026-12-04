@@ -11,6 +11,40 @@ double DistancePointToSegment(Vec2 p, Vec2 a, Vec2 b)
     return Distance(p, a + ab * t);
 }
 
+bool SegmentsIntersect(Vec2 a, Vec2 b, Vec2 c, Vec2 d)
+{
+    const double d1 = Cross(b - a, c - a);
+    const double d2 = Cross(b - a, d - a);
+    const double d3 = Cross(d - c, a - c);
+    const double d4 = Cross(d - c, b - c);
+    if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+        return true;
+    }
+    // Collinear or touching cases.
+    const double eps = 1e-12;
+    return DistancePointToSegment(c, a, b) <= eps || DistancePointToSegment(d, a, b) <= eps ||
+           DistancePointToSegment(a, c, d) <= eps || DistancePointToSegment(b, c, d) <= eps;
+}
+
+double DistanceSegmentToSegment(Vec2 a, Vec2 b, Vec2 c, Vec2 d)
+{
+    if (SegmentsIntersect(a, b, c, d)) return 0.0;
+    return std::min({DistancePointToSegment(a, c, d), DistancePointToSegment(b, c, d),
+                     DistancePointToSegment(c, a, b), DistancePointToSegment(d, a, b)});
+}
+
+double DistanceSegmentToPolygon(Vec2 a, Vec2 b, const std::vector<Vec2>& polygon)
+{
+    if (polygon.empty()) return std::numeric_limits<double>::infinity();
+    if (PointInPolygon(a, polygon) || PointInPolygon(b, polygon)) return 0.0;
+    double best = std::numeric_limits<double>::infinity();
+    for (size_t i = 0, j = polygon.size() - 1; i < polygon.size(); j = i++) {
+        best = std::min(best, DistanceSegmentToSegment(a, b, polygon[j], polygon[i]));
+        if (best == 0.0) break;
+    }
+    return best;
+}
+
 bool PointInPolygon(Vec2 p, const std::vector<Vec2>& polygon)
 {
     bool inside = false;

@@ -31,7 +31,7 @@ ctest --output-on-failure
 ./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "[parser]"      # inline-board parser tests
 ./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "[boards]"      # regression tests on tests/pcb_files
 ./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "[routing]"     # Route() contract tests
-./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "~[per-net]"    # skip the slow per-net sections
+./build/windows-msvc-debug/tests/Release/AutorouterTests.exe "[slow]"       # full routes of every board (hidden; use Release)
 ```
 
 On Windows, CMake ships with the VS Build Tools (not on PATH):
@@ -57,7 +57,8 @@ The existing build tree is `build/windows-msvc-debug` (preset `windows-msvc-debu
    - `Geometry.h`: `Vec2`, `BBox`, `RotateKicad`, arc tessellation, point/segment helpers
    - `PcbData`: the canonical board model (`PcbPad`, `PcbTrack`, `PcbVia`, `PcbZone`, `PcbOutlineEdge`, nets, copper layers)
    - `PcbParser`: converts the S-expression tree to `PcbData` (KiCad 4/5 and 6+ syntax)
-   - `AutorouterCore`: load + `Route(settings, netCodes)`; `RoutingGrid`: A* grid (to be rewritten)
+   - `AutorouterCore`: load + `Route(settings, netCodes)`; router in `RoutingGrid`, `PathSearch`, `GridRouter`
+   - `BoardCheck`: clearance/connectivity checks independent of the router
    - **Plain C++17, no wxWidgets**, so the same data can feed CUDA code. Depends privately on KiCadParser.
 
 3. **PCBAutorouterApp** (`src/gui/`) - wxWidgets GUI, the only target that links wxWidgets
@@ -83,13 +84,32 @@ The existing build tree is `build/windows-msvc-debug` (preset `windows-msvc-debu
 All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `#include "kicad/Sexp.h"`,
 `#include "gui/PcbCanvas.h"` (via `target_include_directories(... PUBLIC <src>)`).
 
-### Routing Implementation Status
+### Routing Implementation
 
-- `AutorouterCore::Route()` validates input and reports progress but does not route yet
-  (`success = false`, "Routing is not implemented yet.").
-- Planned: multi-layer grid with clearance-inflated obstacles and vias, A* per net inside a
-  negotiated-congestion (PathFinder) rip-up/reroute loop driven by `routing_passes`, routed tracks
-  written back to `PcbData`; then a CUDA wavefront backend behind the same interface.
+`AutorouterCore::Route(settings, netCodes)` removes the existing tracks/vias of those nets
+(`remove_existing_routing`) and runs `GridRouter`, which adds `autorouted` tracks and vias to `PcbData`.
+
+- `RoutingGrid`: flat 3D arrays (x, y, copper layer) over the outline bbox. Fixed obstacles (pads,
+  remaining copper, outline + edge clearance, keepouts) are rasterised grown by
+  clearance + track_width/2 (+0.2 pitch margin) into `TrackOwner` (0 free, net code, -1 blocked);
+  a 2D `ViaOwner` map is grown by clearance + via_diameter/2. `PadNet` lets a net enter its own pads.
+- `PathSearch` / `AStarSearch`: A* over cells with 8-way moves and through-via layer changes; the
+  interface is where a CUDA back end plugs in. Costs come from `SearchCosts` (usage, via usage, history).
+- `GridRouter`: PathFinder-style negotiated congestion. Nets (shortest first) grow as trees, pad by
+  pad. Each routed net claims keep-out "halos" in `m_usage` (3D, track centrelines) and `m_viaUsage`
+  (2D, via centres), with a 0.5 pitch margin for diagonal steps. Conflicting nets are ripped up and
+  rerouted for `routing_passes` with growing present/history costs, then a final strict pass treats
+  halos as hard obstacles so the output is clearance-clean.
+- Hemmed-in pads (fine pitch, e.g. USB-C at 0.5 mm) get off-grid escape stubs checked exactly with
+  `CopperIndex`; pads smaller than a cell get a micro-stub to their nearest cell.
+- `AutorouterCore::DefaultSettingsFor(board)` uses the board's Default net class
+  (`net_class` in KiCad 4/5 files, `.kicad_pro` for KiCad 6+) and a pitch of ~(track+clearance)/2.5.
+- `BoardCheck`: independent clearance check and connectivity check (`IsNetConnected`) used to
+  validate router output; keep it independent of the grid.
+
+Status (Release): Thermal_Camera 49/49 nets in ~0.9 s; A64 358/411 nets in ~117 s, clean and connected.
+Copper zones are ignored (not obstacles, not connections); blind vias and keeping pre-routes are not
+supported yet.
 
 ## Testing
 
@@ -100,7 +120,9 @@ libraries - no wxWidgets - which also guards that the core stays wx-free. `tests
 - `PcbParserTests.cpp`: small inline boards in KiCad 4/5 and 6+ syntax with hand-computed expectations
 - `BoardRegressionTests.cpp`: exact counts/positions for the sample boards, plus a consistency check
   that free track ends land on same-net pads (catches placement and net-code bugs)
-- `RoutingTests.cpp`: `Route()` contract (plausible results, not exact routes)
+- `RoutingTests.cpp`: synthetic boards with known answers + full Thermal_Camera route, checked for
+  clearance and connectivity. `"[slow]"` (hidden) routes every sample board - run it in Release.
+- `BoardCheckTests.cpp`: the checker itself
 - `TestBoards.h`: board discovery and `LoadBoardCached()` - Catch2 re-runs a test case per leaf
   SECTION, so always load boards through the cache.
 

@@ -146,6 +146,7 @@ TEST_CASE("Board: empty_board", "[core][boards]")
     CHECK(board->GetRoutableNetCodes().empty());
     CHECK(board->GetOutline().size() == 4);
     CheckOutline(*board, 100, 100, 150, 150);
+    CHECK(board->GetDesignRules().source.empty()); // built-in defaults
 }
 
 TEST_CASE("Board: Thermal_Camera (KiCad 7)", "[core][boards]")
@@ -158,6 +159,14 @@ TEST_CASE("Board: Thermal_Camera (KiCad 7)", "[core][boards]")
     CHECK(board->GetTracks().size() == 505);
     CHECK(board->GetVias().size() == 100);
     CHECK(board->GetZones().size() == 3);
+
+    // KiCad 7 keeps the net classes in Thermal_Camera.kicad_pro.
+    const DesignRules& rules = board->GetDesignRules();
+    CHECK(rules.source == "Thermal_Camera.kicad_pro");
+    CHECK(rules.clearance == Approx(0.2));
+    CHECK(rules.trackWidth == Approx(0.254));
+    CHECK(rules.viaDiameter == Approx(0.8));
+    CHECK(rules.viaDrill == Approx(0.4));
 
     // Outline uses (stroke (width ..)) lines and rounded-corner arcs.
     CheckOutline(*board, 116.55, 52.0225, 196.55, 102.0225);
@@ -189,6 +198,13 @@ TEST_CASE("Board: A64-OlinuXino (KiCad 4, 6 layers)", "[core][boards]")
     CHECK(board->GetVias().size() == 1161);
     CheckOutline(*board, 100, 37.5, 190, 100);
     CHECK(board->GetNetName(1) == "+5V_EXT");
+
+    const DesignRules& rules = board->GetDesignRules();
+    CHECK(rules.source == "net_class Default");
+    CHECK(rules.clearance == Approx(0.10668));
+    CHECK(rules.trackWidth == Approx(0.127));
+    CHECK(rules.viaDiameter == Approx(0.327));
+    CHECK(rules.viaDrill == Approx(0.2));
 }
 
 TEST_CASE("Board: every sample board is geometrically consistent", "[core][boards]")

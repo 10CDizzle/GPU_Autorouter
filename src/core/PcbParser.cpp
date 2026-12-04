@@ -6,7 +6,11 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <optional>
+#include <regex>
+#include <sstream>
 
 namespace {
 
@@ -95,6 +99,7 @@ public:
         }
         for (const auto& child : root.getList()) {
             if (child.head() == "net") ReadNetDeclaration(child);
+            else if (child.head() == "net_class") ReadNetClass(child);
         }
 
         const Transform identity;
@@ -141,6 +146,20 @@ private:
         if (!code) return;
         const std::string* name = node.atomAt(2);
         m_out.AddNet(*code, name ? *name : std::string());
+    }
+
+    // KiCad 4/5: (net_class Default "desc" (clearance c) (trace_width w) (via_dia d) (via_drill h) ...)
+    void ReadNetClass(const SexpNode& node)
+    {
+        const std::string* name = node.atomAt(1);
+        if (!name || *name != "Default") return;
+        DesignRules rules = m_out.GetDesignRules();
+        if (auto v = readScalar(node, "clearance")) rules.clearance = *v;
+        if (auto v = readScalar(node, "trace_width")) rules.trackWidth = *v;
+        if (auto v = readScalar(node, "via_dia")) rules.viaDiameter = *v;
+        if (auto v = readScalar(node, "via_drill")) rules.viaDrill = *v;
+        rules.source = "net_class Default";
+        m_out.SetDesignRules(rules);
     }
 
     // Net reference on an item: (net 3), (net 3 "GND"), or by name (net "GND").
@@ -404,6 +423,72 @@ private:
     PcbData& m_out;
 };
 
+/**
+ * KiCad 6+ keeps net classes in the project file (JSON) next to the board:
+ * net_settings.classes[name == "Default"].{clearance, track_width, via_diameter, via_drill}.
+ * A targeted scan is enough here; returns false if anything is missing.
+ */
+bool ReadProjectRules(const std::filesystem::path& projectPath, DesignRules& rules)
+{
+    std::ifstream in(projectPath, std::ios::binary);
+    if (!in) return false;
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    const std::string text = buffer.str();
+
+    size_t pos = text.find("\"net_settings\"");
+    if (pos == std::string::npos) return false;
+    pos = text.find("\"classes\"", pos);
+    if (pos == std::string::npos) return false;
+    pos = text.find('[', pos);
+    if (pos == std::string::npos) return false;
+
+    // Walk the objects of the classes array, honouring strings.
+    const std::regex isDefault(R"re("name"\s*:\s*"Default")re");
+    for (size_t i = pos + 1; i < text.size() && text[i] != ']'; ++i) {
+        if (text[i] != '{') continue;
+        int depth = 0;
+        bool inString = false;
+        size_t end = i;
+        for (; end < text.size(); ++end) {
+            const char c = text[end];
+            if (inString) {
+                if (c == '\\') ++end; // skip the escaped character
+                else if (c == '"') inString = false;
+            } else if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}' && --depth == 0) {
+                break;
+            }
+        }
+        const std::string object = text.substr(i, end - i + 1);
+        i = end;
+        if (!std::regex_search(object, isDefault)) continue;
+
+        auto number = [&](const char* key, double& out) {
+            const std::regex re(std::string("\"") + key + R"re("\s*:\s*([-+0-9.eE]+))re");
+            std::smatch m;
+            if (!std::regex_search(object, m, re)) return false;
+            const std::string digits = m[1].str();
+            const auto value = toDouble(&digits);
+            if (!value) return false;
+            out = *value;
+            return true;
+        };
+        DesignRules found = rules;
+        if (!number("clearance", found.clearance) || !number("track_width", found.trackWidth) ||
+            !number("via_diameter", found.viaDiameter) || !number("via_drill", found.viaDrill)) {
+            return false;
+        }
+        found.source = projectPath.filename().u8string();
+        rules = found;
+        return true;
+    }
+    return false;
+}
+
 std::shared_ptr<PcbData> BuildBoard(const KicadPcb& file, bool loaded, std::string& error)
 {
     if (!loaded) {
@@ -426,7 +511,15 @@ std::shared_ptr<PcbData> PcbParser::parseFile(const std::string& utf8Path)
 {
     KicadPcb file;
     const bool loaded = file.loadFromFile(utf8Path);
-    return BuildBoard(file, loaded, m_lastError);
+    auto board = BuildBoard(file, loaded, m_lastError);
+    if (board) {
+        // KiCad 6+ projects keep the design rules next to the board.
+        auto project = std::filesystem::u8path(utf8Path);
+        project.replace_extension(".kicad_pro");
+        DesignRules rules = board->GetDesignRules();
+        if (ReadProjectRules(project, rules)) board->SetDesignRules(rules);
+    }
+    return board;
 }
 
 std::shared_ptr<PcbData> PcbParser::parseString(const std::string& contents)

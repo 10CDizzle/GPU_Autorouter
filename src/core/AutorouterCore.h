@@ -1,30 +1,12 @@
 #ifndef AUTOROUTER_CORE_H
 #define AUTOROUTER_CORE_H
 
-#include <functional>
+#include "core/RoutingTypes.h"
 #include <memory>
 #include <string>
 #include <vector>
 
 class PcbData;
-
-struct RoutingSettings {
-    int routing_passes = 10;
-    // Track width, clearance, via sizes etc. will be added with the router.
-
-    /** Optional progress reporting; called from the routing thread. */
-    std::function<void(const std::string&)> progress_callback;
-};
-
-struct RoutingResult {
-    bool success = false;
-    std::string message;          // human-readable summary or error
-    double time_ms = 0.0;
-    int nets_total = 0;           // nets requested
-    int nets_routed = 0;          // nets fully connected
-    double total_track_length = 0.0; // mm of new track
-    int via_count = 0;            // new vias
-};
 
 class AutorouterCore {
 public:
@@ -49,6 +31,12 @@ public:
         m_pcbData = std::move(board);
         m_lastError.clear();
     }
+
+    /**
+     * @brief Routing settings matching the board's own default net class, with
+     * a grid pitch fine enough for its track width and clearance.
+     */
+    static RoutingSettings DefaultSettingsFor(const PcbData& board);
 
     /**
      * @brief Routes the given nets.

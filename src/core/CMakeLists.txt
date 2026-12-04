@@ -5,6 +5,9 @@ add_library(AutorouterCore
     PcbData.cpp
     PcbParser.cpp
     RoutingGrid.cpp
+    PathSearch.cpp
+    GridRouter.cpp
+    BoardCheck.cpp
     AutorouterCore.cpp
 )
 

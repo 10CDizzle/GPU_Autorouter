@@ -1,0 +1,96 @@
+#ifndef CORE_GRID_ROUTER_H
+#define CORE_GRID_ROUTER_H
+
+// Negotiated-congestion ("PathFinder") router on a RoutingGrid.
+//
+// Each net is routed as a tree: starting from one pad, repeatedly search from
+// everything connected so far to the nearest unconnected pad. Every routed
+// net claims a keep-out area around its tracks and vias ("halo"). In the
+// negotiated passes other nets may still enter a halo at a price that grows
+// each pass, plus a history cost on cells that were contested before; nets
+// whose paths sit in another net's halo are ripped up and rerouted. Nets still
+// in conflict after the last pass are rerouted once more treating all halos as
+// hard obstacles, so the emitted copper never violates the clearance.
+
+#include "core/PathSearch.h"
+#include "core/RoutingGrid.h"
+#include "core/RoutingTypes.h"
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+class CopperIndex;
+class PcbData;
+
+class GridRouter {
+public:
+    GridRouter(PcbData& board, const RoutingSettings& settings);
+
+    /**
+     * Routes the given nets and adds the resulting tracks and vias to the
+     * board (flagged `autorouted`). Existing copper is treated as fixed.
+     */
+    RoutingResult Run(const std::vector<int>& netCodes);
+
+private:
+    /**
+     * Off-grid connection from a hemmed-in pad to a free grid cell: pad centre,
+     * then straight out along a pad axis, then to the cell centre.
+     */
+    struct EscapeStub {
+        std::vector<Vec2> points;
+        int layer = 0;
+        uint32_t terminal = 0;       // the grid cell the router connects to
+        std::vector<uint32_t> cells; // cells under the stub, for keep-outs
+    };
+
+    struct NetJob {
+        int code = 0;
+        std::unordered_map<uint32_t, EscapeStub> escapes; // terminal cell -> stub
+        std::vector<EscapeStub> usedStubs;
+        std::vector<std::vector<uint32_t>> terminals; // per pad: cells to connect to
+        std::vector<Vec2> padCenters;
+        double span = 0.0;                            // half-perimeter of pad bounding box
+        std::vector<std::vector<uint32_t>> paths;     // routed connections
+        std::vector<uint32_t> halo;                   // cells counted in m_usage
+        std::vector<uint32_t> viaHalo;                // planar cells counted in m_viaUsage
+        bool complete = false;
+    };
+
+    void PrepareJobs(const std::vector<int>& netCodes);
+    /** True if the pad's own cells cannot reach open space (fixed obstacles only). */
+    bool IsHemmedIn(int net, const std::vector<uint32_t>& cells) const;
+    void AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob& job, std::vector<uint32_t>& terminals);
+    void UseStubAt(NetJob& job, uint32_t cell);
+    void RouteNet(NetJob& job, bool strict);
+    void RipUp(NetJob& job);
+    void ClaimHalo(NetJob& job);
+    /** Cells where the net's paths sit inside another net's halo. */
+    std::vector<uint32_t> ConflictCells(const NetJob& job) const;
+    bool IsViaCell(const std::vector<uint32_t>& path, size_t i) const;
+    void Emit(const NetJob& job, RoutingResult& result);
+    void Report(const std::string& message) const;
+    bool Cancelled() const;
+
+    PcbData& m_board;
+    RoutingSettings m_settings;
+    RoutingGrid m_grid;
+    std::unique_ptr<AStarSearch> m_search;
+    std::vector<NetJob> m_jobs;
+
+    std::vector<uint16_t> m_usage;    // 3D: track keep-outs of routed nets
+    std::vector<uint16_t> m_viaUsage; // 2D: where routed nets forbid via centres
+    std::vector<float> m_history;
+    float m_presentFactor = 0.5f;
+
+    std::vector<uint32_t> m_haloStamp;   // 3D dedupe while claiming
+    std::vector<uint32_t> m_planarStamp; // 2D dedupe while claiming
+    uint32_t m_haloGeneration = 0;
+    // Keep-out disks, in cells. Radii are centre-to-centre distances.
+    std::vector<std::pair<int, int>> m_trackHalo;       // track -> other track centrelines
+    std::vector<std::pair<int, int>> m_viaHalo;         // via -> other track centrelines (all layers)
+    std::vector<std::pair<int, int>> m_trackViaBlock;   // track -> other via centres
+    std::vector<std::pair<int, int>> m_viaViaBlock;     // via -> other via centres
+};
+
+#endif // CORE_GRID_ROUTER_H

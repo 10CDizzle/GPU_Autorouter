@@ -2,27 +2,23 @@
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 
-AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNames)
+AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNames,
+                                   const std::vector<wxString>& copperLayerNames, const RoutingSettings& defaults)
     : wxDialog(parent, wxID_ANY, "Autorouter Settings", wxDefaultPosition, wxSize(600, 500),
-               wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+               wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+      m_defaults(defaults)
 {
-    // --- Main Layout ---
-    // Main sizer for the dialog
     wxBoxSizer* mainSizer = new wxBoxSizer(wxVERTICAL);
-
-    // Notebook for tabs
     m_notebook = new wxNotebook(this, wxID_ANY);
 
-    // --- General Tab ---
+    // --- General: nets and passes ---
     wxPanel* generalPanel = new wxPanel(m_notebook);
-    wxBoxSizer* generalSizer = new wxBoxSizer(wxVERTICAL); // Top-level sizer for this tab
-    generalPanel->SetSizerAndFit(generalSizer);
+    wxBoxSizer* generalSizer = new wxBoxSizer(wxVERTICAL);
 
-    // --- Routing Target Box ---
-    wxStaticBoxSizer* targetSizer = new wxStaticBoxSizer(wxVERTICAL, generalPanel, "Routing Target");
+    wxStaticBoxSizer* targetSizer = new wxStaticBoxSizer(wxVERTICAL, generalPanel, "Nets to route");
     generalSizer->Add(targetSizer, 1, wxEXPAND | wxALL, 5);
-
     m_netListBox = new wxCheckListBox(targetSizer->GetStaticBox(), wxID_ANY, wxDefaultPosition, wxDefaultSize, netNames);
+    for (unsigned int i = 0; i < m_netListBox->GetCount(); ++i) m_netListBox->Check(i, true);
     targetSizer->Add(m_netListBox, 1, wxEXPAND | wxALL, 5);
 
     wxBoxSizer* buttonSizer = new wxBoxSizer(wxHORIZONTAL);
@@ -32,73 +28,99 @@ AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNam
     buttonSizer->Add(selectNoneButton, 0);
     targetSizer->Add(buttonSizer, 0, wxALIGN_LEFT | wxLEFT | wxBOTTOM, 5);
 
-    // --- Routing Settings Box ---
-    wxStaticBoxSizer* settingsSizer = new wxStaticBoxSizer(wxVERTICAL, generalPanel, "Routing Settings");
-    generalSizer->Add(settingsSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
-
-    wxFlexGridSizer* gridSizer = new wxFlexGridSizer(2, 10, 10); // 2 cols, 10px hgap, 10px vgap
-    gridSizer->AddGrowableCol(1, 1);
-
-    gridSizer->Add(new wxStaticText(settingsSizer->GetStaticBox(), wxID_ANY, "Routing Passes:"), 0, wxALIGN_CENTER_VERTICAL);
-    m_routingPassesCtrl = new wxSpinCtrl(settingsSizer->GetStaticBox(), wxID_ANY, "10", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 1, 100, 10);
-    gridSizer->Add(m_routingPassesCtrl, 1, wxEXPAND);
-    settingsSizer->Add(gridSizer, 1, wxEXPAND | wxALL, 5);
-
+    wxStaticBoxSizer* passSizer = new wxStaticBoxSizer(wxVERTICAL, generalPanel, "Rip-up and reroute");
+    wxFlexGridSizer* passGrid = new wxFlexGridSizer(2, 10, 10);
+    passGrid->Add(new wxStaticText(passSizer->GetStaticBox(), wxID_ANY, "Routing passes:"), 0, wxALIGN_CENTER_VERTICAL);
+    m_routingPassesCtrl = new wxSpinCtrl(passSizer->GetStaticBox(), wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                         wxDefaultSize, wxSP_ARROW_KEYS, 1, 100, defaults.routing_passes);
+    passGrid->Add(m_routingPassesCtrl, 0);
+    passSizer->Add(passGrid, 0, wxALL, 5);
+    generalSizer->Add(passSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
     generalPanel->SetSizer(generalSizer);
     m_notebook->AddPage(generalPanel, "General");
 
-    // --- Sizes & Clearances Tab ---
+    // --- Sizes & Clearances ---
     wxPanel* sizesPanel = new wxPanel(m_notebook);
+    wxFlexGridSizer* sizesGrid = new wxFlexGridSizer(2, 8, 10);
+    m_trackWidthCtrl = AddMillimetres(sizesPanel, sizesGrid, "Track width (mm):", defaults.track_width, 0.05, 5.0, 0.01);
+    m_clearanceCtrl = AddMillimetres(sizesPanel, sizesGrid, "Clearance (mm):", defaults.clearance, 0.0, 5.0, 0.01);
+    m_viaDiameterCtrl = AddMillimetres(sizesPanel, sizesGrid, "Via diameter (mm):", defaults.via_diameter, 0.1, 5.0, 0.05);
+    m_viaDrillCtrl = AddMillimetres(sizesPanel, sizesGrid, "Via drill (mm):", defaults.via_drill, 0.05, 4.0, 0.05);
     wxBoxSizer* sizesSizer = new wxBoxSizer(wxVERTICAL);
-    sizesSizer->Add(new wxStaticText(sizesPanel, wxID_ANY, "Placeholder for design rules (track widths, clearances, via sizes)."),
-                    wxSizerFlags().Border(wxALL, 10));
+    sizesSizer->Add(sizesGrid, 0, wxALL, 10);
     sizesPanel->SetSizer(sizesSizer);
     m_notebook->AddPage(sizesPanel, "Sizes & Clearances");
 
-    // --- Layers Tab ---
+    // --- Layers ---
     wxPanel* layersPanel = new wxPanel(m_notebook);
     wxBoxSizer* layersSizer = new wxBoxSizer(wxVERTICAL);
-    layersSizer->Add(new wxStaticText(layersPanel, wxID_ANY, "Placeholder for layer-specific rules (enabled layers, preferred direction)."),
-                     wxSizerFlags().Border(wxALL, 10));
+    layersSizer->Add(new wxStaticText(layersPanel, wxID_ANY, "Copper layers the router may use:"), 0, wxALL, 5);
+    m_layerListBox = new wxCheckListBox(layersPanel, wxID_ANY);
+    for (size_t i = 0; i < copperLayerNames.size(); ++i) {
+        const int index = m_layerListBox->Append(copperLayerNames[i]);
+        m_layerListBox->Check(index, IsOnLayer(defaults.allowed_layers, static_cast<int>(i)));
+    }
+    layersSizer->Add(m_layerListBox, 1, wxEXPAND | wxALL, 5);
     layersPanel->SetSizer(layersSizer);
     m_notebook->AddPage(layersPanel, "Layers");
 
-    // --- Advanced Tab ---
+    // --- Advanced ---
     wxPanel* advancedPanel = new wxPanel(m_notebook);
+    wxFlexGridSizer* advancedGrid = new wxFlexGridSizer(2, 8, 10);
+    m_gridPitchCtrl = AddMillimetres(advancedPanel, advancedGrid, "Grid pitch (mm):", defaults.grid_pitch, 0.02, 1.0, 0.01);
+    m_viaCostCtrl = AddMillimetres(advancedPanel, advancedGrid, "Via cost (mm of track):", defaults.via_cost, 0.0, 50.0, 0.5);
     wxBoxSizer* advancedSizer = new wxBoxSizer(wxVERTICAL);
-    advancedSizer->Add(new wxStaticText(advancedPanel, wxID_ANY, "Placeholder for advanced costing and GPU performance settings."),
-                       wxSizerFlags().Border(wxALL, 10));
+    advancedSizer->Add(advancedGrid, 0, wxALL, 10);
+    advancedSizer->Add(new wxStaticText(advancedPanel, wxID_ANY,
+                                        "A finer grid fits more routes but uses more memory and time."),
+                       0, wxLEFT | wxRIGHT, 10);
     advancedPanel->SetSizer(advancedSizer);
     m_notebook->AddPage(advancedPanel, "Advanced");
 
     mainSizer->Add(m_notebook, 1, wxEXPAND | wxALL, 5);
-
-    // Standard dialog buttons (OK, Cancel)
-    mainSizer->Add(CreateStdDialogButtonSizer(wxOK | wxCANCEL),
-                   wxSizerFlags().Expand().Border(wxALL, 5));
-
+    mainSizer->Add(CreateStdDialogButtonSizer(wxOK | wxCANCEL), wxSizerFlags().Expand().Border(wxALL, 5));
     SetSizerAndFit(mainSizer);
     CentreOnParent();
 
-    // --- Bind Events ---
     selectAllButton->Bind(wxEVT_BUTTON, &AutorouterDialog::OnSelectAll, this);
     selectNoneButton->Bind(wxEVT_BUTTON, &AutorouterDialog::OnSelectNone, this);
+    Bind(wxEVT_BUTTON, &AutorouterDialog::OnOk, this, wxID_OK);
 }
 
-void AutorouterDialog::OnSelectAll(wxCommandEvent& event)
+wxSpinCtrlDouble* AutorouterDialog::AddMillimetres(wxWindow* parent, wxFlexGridSizer* grid, const wxString& label,
+                                                   double value, double min, double max, double step)
 {
-    for (unsigned int i = 0; i < m_netListBox->GetCount(); ++i)
-    {
-        m_netListBox->Check(i, true);
-    }
+    grid->Add(new wxStaticText(parent, wxID_ANY, label), 0, wxALIGN_CENTER_VERTICAL);
+    auto* ctrl = new wxSpinCtrlDouble(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                      wxSP_ARROW_KEYS, min, max, value, step);
+    ctrl->SetDigits(3);
+    grid->Add(ctrl, 0);
+    return ctrl;
 }
 
-void AutorouterDialog::OnSelectNone(wxCommandEvent& event)
+void AutorouterDialog::OnSelectAll(wxCommandEvent&)
 {
-    for (unsigned int i = 0; i < m_netListBox->GetCount(); ++i)
-    {
-        m_netListBox->Check(i, false);
+    for (unsigned int i = 0; i < m_netListBox->GetCount(); ++i) m_netListBox->Check(i, true);
+}
+
+void AutorouterDialog::OnSelectNone(wxCommandEvent&)
+{
+    for (unsigned int i = 0; i < m_netListBox->GetCount(); ++i) m_netListBox->Check(i, false);
+}
+
+void AutorouterDialog::OnOk(wxCommandEvent& event)
+{
+    wxArrayInt layers;
+    m_layerListBox->GetCheckedItems(layers);
+    if (layers.IsEmpty()) {
+        wxMessageBox("Enable at least one copper layer.", "Autorouter", wxOK | wxICON_WARNING, this);
+        return;
     }
+    if (m_viaDrillCtrl->GetValue() >= m_viaDiameterCtrl->GetValue()) {
+        wxMessageBox("The via drill must be smaller than the via diameter.", "Autorouter", wxOK | wxICON_WARNING, this);
+        return;
+    }
+    event.Skip(); // let the dialog close
 }
 
 wxArrayInt AutorouterDialog::GetSelectedNets() const
@@ -108,7 +130,20 @@ wxArrayInt AutorouterDialog::GetSelectedNets() const
     return selections;
 }
 
-int AutorouterDialog::GetRoutingPasses() const
+RoutingSettings AutorouterDialog::GetSettings() const
 {
-    return m_routingPassesCtrl->GetValue();
+    RoutingSettings s = m_defaults;
+    s.routing_passes = m_routingPassesCtrl->GetValue();
+    s.track_width = m_trackWidthCtrl->GetValue();
+    s.clearance = m_clearanceCtrl->GetValue();
+    s.via_diameter = m_viaDiameterCtrl->GetValue();
+    s.via_drill = m_viaDrillCtrl->GetValue();
+    s.grid_pitch = m_gridPitchCtrl->GetValue();
+    s.via_cost = m_viaCostCtrl->GetValue();
+
+    wxArrayInt layers;
+    m_layerListBox->GetCheckedItems(layers);
+    s.allowed_layers = 0;
+    for (int layer : layers) s.allowed_layers |= LayerBit(layer);
+    return s;
 }

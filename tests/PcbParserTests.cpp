@@ -69,6 +69,8 @@ const char* kLegacyBoard = R"SX((kicad_pcb (version 20171130) (host pcbnew 5.1.6
   (net 0 "")
   (net 1 GND)
   (net 2 VCC)
+  (net_class Default "This is the default net class." (clearance 0.1) (trace_width 0.127)
+    (via_dia 0.4) (via_drill 0.2) (add_net GND) (add_net VCC))
   (module R_0603 (layer F.Cu) (tedit 0) (tstamp 0) (at 50 50 180)
     (fp_text reference R7 (at 0 0 180) (layer F.SilkS))
     (fp_line (start -2 -1) (end 2 -1) (layer F.SilkS) (width 0.12))
@@ -188,6 +190,14 @@ TEST_CASE("Parser (KiCad 6+): tracks, arcs, vias, zones and outline", "[core][pa
 TEST_CASE("Parser (KiCad 4/5): legacy syntax", "[core][parser]")
 {
     auto board = Parse(kLegacyBoard);
+
+    // Default net class rules.
+    const DesignRules& rules = board->GetDesignRules();
+    CHECK(rules.clearance == Approx(0.1));
+    CHECK(rules.trackWidth == Approx(0.127));
+    CHECK(rules.viaDiameter == Approx(0.4));
+    CHECK(rules.viaDrill == Approx(0.2));
+    CHECK(rules.source == "net_class Default");
 
     // Copper layers ordered top to bottom whatever the file order.
     CHECK(board->GetCopperLayerNames() == std::vector<std::string>{"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"});

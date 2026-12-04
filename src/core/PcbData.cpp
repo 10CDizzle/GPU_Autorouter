@@ -98,6 +98,7 @@ PcbData::PcbData()
 void PcbData::Clear()
 {
     m_copperLayers = {"F.Cu", "B.Cu"};
+    m_rules = DesignRules{};
     m_nets.clear();
     m_netIndexByCode.clear();
     m_tracks.clear();
@@ -212,6 +213,31 @@ void PcbData::AddOutlineEdge(const PcbOutlineEdge& edge)
     m_outline.push_back(edge);
     m_outlineBox.Expand(edge.start);
     m_outlineBox.Expand(edge.end);
+}
+
+void PcbData::RemoveRouting(const std::vector<int>& netCodes)
+{
+    auto inSet = [&](int code) {
+        return std::find(netCodes.begin(), netCodes.end(), code) != netCodes.end();
+    };
+    m_tracks.erase(std::remove_if(m_tracks.begin(), m_tracks.end(),
+                                  [&](const PcbTrack& t) { return inSet(t.netCode); }),
+                   m_tracks.end());
+    m_vias.erase(std::remove_if(m_vias.begin(), m_vias.end(),
+                                [&](const PcbVia& v) { return inSet(v.netCode); }),
+                 m_vias.end());
+
+    // Recompute the item bounds from what remains.
+    m_itemBox = BBox{};
+    for (const auto& t : m_tracks) {
+        m_itemBox.Expand(t.start, t.width * 0.5);
+        m_itemBox.Expand(t.end, t.width * 0.5);
+    }
+    for (const auto& v : m_vias) m_itemBox.Expand(v.pos, v.diameter * 0.5);
+    for (const auto& p : m_pads) m_itemBox.Expand(p.GetBoundingBox());
+    for (const auto& z : m_zones) {
+        for (const Vec2& p : z.outline) m_itemBox.Expand(p);
+    }
 }
 
 BBox PcbData::GetBoundingBox() const

@@ -35,6 +35,7 @@ struct PcbTrack {
     double width = 0.0;
     int layer = 0;
     int netCode = kNoNet;
+    bool autorouted = false; // created by the router (vs. loaded from the file)
 };
 
 struct PcbVia {
@@ -44,6 +45,7 @@ struct PcbVia {
     int startLayer = 0; // inclusive, startLayer <= endLayer
     int endLayer = 0;
     int netCode = kNoNet;
+    bool autorouted = false;
 
     LayerMask Layers() const;
 };
@@ -92,6 +94,16 @@ struct PcbZone {
     bool keepoutVias = false;
 };
 
+/** The board's default net class rules (millimetres). */
+struct DesignRules {
+    double clearance = 0.2;
+    double trackWidth = 0.25;
+    double viaDiameter = 0.6;
+    double viaDrill = 0.3;
+    /** Where the values came from; empty if these are built-in defaults. */
+    std::string source;
+};
+
 /** One straight piece of the board outline (Edge.Cuts), arcs tessellated. */
 struct PcbOutlineEdge {
     Vec2 start;
@@ -114,6 +126,10 @@ public:
     int FindCopperLayer(const std::string& name) const;
     LayerMask GetAllCopperLayers() const;
 
+    // --- Design rules -----------------------------------------------------
+    void SetDesignRules(const DesignRules& rules) { m_rules = rules; }
+    const DesignRules& GetDesignRules() const { return m_rules; }
+
     // --- Nets -------------------------------------------------------------
     /** Declares a net. Re-declaring a code replaces its name. */
     void AddNet(int code, const std::string& name);
@@ -134,6 +150,9 @@ public:
     void AddZone(const PcbZone& zone);
     void AddOutlineEdge(const PcbOutlineEdge& edge);
 
+    /** Removes all tracks and vias belonging to the given nets. */
+    void RemoveRouting(const std::vector<int>& netCodes);
+
     const std::vector<PcbTrack>& GetTracks() const { return m_tracks; }
     const std::vector<PcbVia>& GetVias() const { return m_vias; }
     const std::vector<PcbPad>& GetPads() const { return m_pads; }
@@ -147,6 +166,7 @@ public:
 
 private:
     std::vector<std::string> m_copperLayers;
+    DesignRules m_rules;
     std::vector<PcbNet> m_nets;
     std::unordered_map<int, size_t> m_netIndexByCode;
 

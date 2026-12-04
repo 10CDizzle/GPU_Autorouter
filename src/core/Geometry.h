@@ -87,6 +87,15 @@ struct BBox {
 
 double DistancePointToSegment(Vec2 p, Vec2 a, Vec2 b);
 
+/** True if segments ab and cd touch or cross. */
+bool SegmentsIntersect(Vec2 a, Vec2 b, Vec2 c, Vec2 d);
+
+/** Shortest distance between segments ab and cd (0 if they intersect). */
+double DistanceSegmentToSegment(Vec2 a, Vec2 b, Vec2 c, Vec2 d);
+
+/** Shortest distance from segment ab to a closed polygon (0 if they overlap). */
+double DistanceSegmentToPolygon(Vec2 a, Vec2 b, const std::vector<Vec2>& polygon);
+
 /** Even-odd point-in-polygon test. The polygon is implicitly closed. */
 bool PointInPolygon(Vec2 p, const std::vector<Vec2>& polygon);
 

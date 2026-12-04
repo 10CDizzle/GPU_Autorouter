@@ -49,6 +49,7 @@ private:
     wxToolBar* m_toolBar;
     LayerControlPanel* m_layerPanel;
     bool m_isNightMode;
+    RoutingSettings m_routingSettings; // last settings used, offered again next time
 
     // Path for the current session file
     wxString m_sessionFilePath;
@@ -122,7 +123,7 @@ bool MyApp::RunHeadlessTest(const wxString& pcbFile)
         return false;
     }
 
-    RoutingSettings settings;
+    const RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
     const std::vector<int> netsToRoute = core.getPcbData()->GetRoutableNetCodes();
     RoutingResult result = core.Route(settings, netsToRoute);
 
@@ -252,6 +253,8 @@ void MyFrame::OnOpenKicad(wxCommandEvent& event)
 
     m_canvas->SetPcbData(m_core->getPcbData().get());
     m_canvas->ZoomToFit();
+    // Start from the board's own design rules.
+    m_routingSettings = AutorouterCore::DefaultSettingsFor(*m_core->getPcbData());
 
     // Populate the layer control panel
     auto layerNames = PcbCanvas::GetDisplayLayerNames(*m_core->getPcbData());
@@ -355,7 +358,12 @@ void MyFrame::OnAutorouter(wxCommandEvent& event)
         netNames.Add(wxString::FromUTF8(board->GetNetName(code)));
     }
 
-    AutorouterDialog dlg(this, netNames);
+    std::vector<wxString> layerNames;
+    for (const auto& name : board->GetCopperLayerNames()) {
+        layerNames.push_back(wxString::FromUTF8(name));
+    }
+
+    AutorouterDialog dlg(this, netNames, layerNames, m_routingSettings);
     if (dlg.ShowModal() == wxID_OK)
     {
         // The dialog lists routable nets in order; map list positions back to net codes.
@@ -363,14 +371,14 @@ void MyFrame::OnAutorouter(wxCommandEvent& event)
         for (int index : dlg.GetSelectedNets()) {
             selectedCodes.push_back(netCodes[index]);
         }
+        m_routingSettings = dlg.GetSettings();
 
-        RoutingSettings settings;
-        settings.routing_passes = dlg.GetRoutingPasses();
-        // TODO(gui): run on a worker thread with progress (planned GUI step).
-        RoutingResult result = m_core->Route(settings, selectedCodes);
-        SetStatusText(wxString::Format("Routed %d/%d nets. %s", result.nets_routed, result.nets_total,
-                                       wxString::FromUTF8(result.message)), 0);
-        m_canvas->Refresh();
+        // TODO(gui): run on a worker thread with progress and cancel (planned GUI step).
+        wxBusyCursor busy;
+        SetStatusText("Routing...", 0);
+        RoutingResult result = m_core->Route(m_routingSettings, selectedCodes);
+        SetStatusText(wxString::Format("%s (%.1f s)", wxString::FromUTF8(result.message), result.time_ms / 1000.0), 0);
+        m_canvas->SetPcbData(board.get());
     }
 }
 

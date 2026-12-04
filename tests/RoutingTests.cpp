@@ -1,23 +1,55 @@
-// Contract tests for AutorouterCore::Route(). They check plausible results
-// rather than exact routes, so they stay valid as the router improves.
+// Router tests: small synthetic boards with known answers, plus full routes
+// of the sample boards validated with the independent checks in BoardCheck.
 
 #include "catch2/catch.hpp"
 #include "TestBoards.h"
 #include "core/AutorouterCore.h"
+#include "core/BoardCheck.h"
+#include "core/PcbParser.h"
+
+#include <algorithm>
+#include <sstream>
 
 namespace {
 
-/** A core holding a private copy of a cached board (routing may modify it). */
-void LoadInto(AutorouterCore& core, const std::string& path)
+// A 40 x 30 mm two-layer board; `body` adds footprints, tracks, etc.
+std::shared_ptr<PcbData> MakeBoard(const std::string& body)
 {
-    std::string error;
-    auto board = LoadBoardCached(path, &error);
-    INFO("Load error: " << error);
+    const std::string text = R"SX((kicad_pcb (version 20221018) (generator test)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "A") (net 2 "B") (net 3 "WALL")
+  (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type default)) (layer "Edge.Cuts"))
+)SX" + body + "\n)";
+    PcbParser parser;
+    auto board = parser.parseString(text);
+    INFO("Parser error: " << parser.GetLastError());
     REQUIRE(board != nullptr);
-    core.setPcbData(std::make_shared<PcbData>(*board));
+    return board;
 }
 
-void CheckPlausible(const RoutingResult& result, int netsRequested)
+std::string SmdPad(const std::string& ref, double x, double y, int net)
+{
+    std::ostringstream s;
+    s << "(footprint \"P\" (layer \"F.Cu\") (at " << x << " " << y << ") (property \"Reference\" \"" << ref
+      << "\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (net " << net << ")))\n";
+    return s.str();
+}
+
+// A wall of net-3 copper on F.Cu across the whole board at x = 20.
+const std::string kWall = R"SX((segment (start 20 -1) (end 20 31) (width 0.5) (layer "F.Cu") (net 3)))SX";
+
+std::vector<const PcbTrack*> RoutedTracks(const PcbData& board)
+{
+    std::vector<const PcbTrack*> out;
+    for (const auto& t : board.GetTracks()) {
+        if (t.autorouted) out.push_back(&t);
+    }
+    return out;
+}
+
+/** Everything that must hold for any routing result. */
+void CheckResult(const PcbData& board, const RoutingResult& result, int netsRequested,
+                 const RoutingSettings& settings)
 {
     INFO("Routed " << result.nets_routed << "/" << result.nets_total << " nets in " << result.time_ms
                    << " ms, " << result.total_track_length << " mm, " << result.via_count
@@ -25,13 +57,48 @@ void CheckPlausible(const RoutingResult& result, int netsRequested)
     CHECK(result.nets_total == netsRequested);
     CHECK(result.nets_routed >= 0);
     CHECK(result.nets_routed <= result.nets_total);
-    CHECK(result.total_track_length >= 0.0);
-    CHECK(result.via_count >= 0);
-    CHECK(result.time_ms >= 0.0);
+    CHECK(result.nets_routed + static_cast<int>(result.failed_nets.size()) == result.nets_total);
+    CHECK(result.success == (result.nets_routed == result.nets_total));
     if (result.nets_routed > 0) {
         CHECK(result.total_track_length > 0.0);
-    } else {
-        CHECK(result.total_track_length == 0.0);
+    }
+
+    // Reported totals match the copper actually added.
+    double length = 0.0;
+    for (const PcbTrack* t : RoutedTracks(board)) length += Distance(t->start, t->end);
+    int vias = 0;
+    for (const auto& v : board.GetVias()) vias += v.autorouted ? 1 : 0;
+    CHECK(length == Approx(result.total_track_length).epsilon(1e-9));
+    CHECK(vias == result.via_count);
+
+    // No routed copper closer than the clearance to another net, except where
+    // a track enters a pad narrower than itself.
+    int padEntry = 0;
+    for (const auto& v : CheckRoutedClearances(board, settings.clearance)) {
+        if (v.atPadEntry) {
+            ++padEntry;
+            continue;
+        }
+        FAIL_CHECK("Clearance violation on layer " << v.layer << ": " << v.description);
+    }
+    if (padEntry > 0) WARN(padEntry << " pad-entry clearance exceptions");
+}
+
+void CheckConnected(const PcbData& board, const std::vector<int>& nets, const RoutingResult& result)
+{
+    for (int code : nets) {
+        const bool failed = std::find(result.failed_nets.begin(), result.failed_nets.end(), code) !=
+                            result.failed_nets.end();
+        if (failed) continue;
+        std::vector<const PcbPad*> isolated;
+        const bool connected = IsNetConnected(board, code, &isolated);
+        std::ostringstream pads;
+        for (const PcbPad* pad : isolated) {
+            pads << " " << pad->footprintRef << "." << pad->number << " @(" << pad->pos.x << "," << pad->pos.y
+                 << ") size " << pad->size.x << "x" << pad->size.y;
+        }
+        INFO("Net " << code << " (" << board.GetNetName(code) << ") reported routed; isolated pads:" << pads.str());
+        CHECK(connected);
     }
 }
 
@@ -49,10 +116,32 @@ TEST_CASE("Route: refuses to run without a board", "[core][routing]")
 TEST_CASE("Route: rejects unknown net codes", "[core][routing]")
 {
     AutorouterCore core;
-    LoadInto(core, PcbFilePath("high_density_smd/Thermal_Camera.kicad_pcb"));
+    core.setPcbData(MakeBoard(SmdPad("P1", 5, 15, 1) + SmdPad("P2", 35, 15, 1)));
     RoutingResult result = core.Route(RoutingSettings{}, {99999});
     CHECK_FALSE(result.success);
     CHECK_THAT(result.message, Catch::Contains("99999"));
+}
+
+TEST_CASE("Route: default settings follow the board's rules", "[core][routing]")
+{
+    auto board = MakeBoard("");
+    DesignRules rules;
+    rules.clearance = 0.107;
+    rules.trackWidth = 0.127;
+    rules.viaDiameter = 0.327;
+    rules.viaDrill = 0.2;
+    board->SetDesignRules(rules);
+    const RoutingSettings s = AutorouterCore::DefaultSettingsFor(*board);
+    CHECK(s.clearance == Approx(0.107));
+    CHECK(s.track_width == Approx(0.127));
+    CHECK(s.via_diameter == Approx(0.327));
+    CHECK(s.via_drill == Approx(0.2));
+    CHECK(s.grid_pitch == Approx(0.09)); // (0.127 + 0.107) / 2.5 = 0.0936, rounded down to 5 um
+
+    rules.trackWidth = 0.5;
+    rules.clearance = 0.3;
+    board->SetDesignRules(rules);
+    CHECK(AutorouterCore::DefaultSettingsFor(*board).grid_pitch == Approx(0.1)); // never coarser
 }
 
 TEST_CASE("Route: loading reports errors", "[core][routing]")
@@ -63,38 +152,149 @@ TEST_CASE("Route: loading reports errors", "[core][routing]")
     CHECK(core.getPcbData() == nullptr);
 }
 
-TEST_CASE("Route: all routable nets on every board", "[core][routing]")
+TEST_CASE("Route: two pads in the open get a straight track", "[core][routing]")
+{
+    AutorouterCore core;
+    core.setPcbData(MakeBoard(SmdPad("P1", 5, 15, 1) + SmdPad("P2", 35, 15, 1)));
+    RoutingSettings settings;
+    RoutingResult result = core.Route(settings, {1});
+
+    const PcbData& board = *core.getPcbData();
+    CheckResult(board, result, 1, settings);
+    CHECK(result.success);
+    CHECK(result.via_count == 0);
+    // Pad edge to pad edge is 29 mm; the route should be close to that.
+    CHECK(result.total_track_length > 28.5);
+    CHECK(result.total_track_length < 30.5);
+    CHECK(IsNetConnected(board, 1));
+    for (const PcbTrack* t : RoutedTracks(board)) {
+        CHECK(t->layer == 0);
+        CHECK(t->width == Approx(settings.track_width));
+    }
+}
+
+TEST_CASE("Route: a wall on the top layer forces vias", "[core][routing]")
+{
+    AutorouterCore core;
+    core.setPcbData(MakeBoard(SmdPad("P1", 5, 15, 1) + SmdPad("P2", 35, 15, 1) + kWall));
+    RoutingSettings settings;
+    RoutingResult result = core.Route(settings, {1});
+
+    const PcbData& board = *core.getPcbData();
+    CheckResult(board, result, 1, settings);
+    CHECK(result.success);
+    CHECK(result.via_count >= 2);
+    CHECK(IsNetConnected(board, 1));
+    bool usedBottom = false;
+    for (const PcbTrack* t : RoutedTracks(board)) usedBottom |= (t->layer == 1);
+    CHECK(usedBottom);
+}
+
+TEST_CASE("Route: an impossible net fails cleanly", "[core][routing]")
+{
+    AutorouterCore core;
+    core.setPcbData(MakeBoard(SmdPad("P1", 5, 15, 1) + SmdPad("P2", 35, 15, 1) + kWall));
+    RoutingSettings settings;
+    settings.allowed_layers = LayerBit(0); // top layer only: the wall cannot be crossed
+    RoutingResult result = core.Route(settings, {1});
+
+    CheckResult(*core.getPcbData(), result, 1, settings);
+    CHECK_FALSE(result.success);
+    CHECK(result.nets_routed == 0);
+    CHECK(result.failed_nets == std::vector<int>{1});
+    CHECK(RoutedTracks(*core.getPcbData()).empty());
+}
+
+TEST_CASE("Route: crossing nets negotiate", "[core][routing]")
+{
+    // Net A runs left-right, net B top-bottom: their direct routes cross.
+    const std::string pads = SmdPad("A1", 5, 15, 1) + SmdPad("A2", 35, 15, 1) + SmdPad("B1", 20, 5, 2) +
+                             SmdPad("B2", 20, 25, 2);
+    SECTION("two layers")
+    {
+        AutorouterCore core;
+        core.setPcbData(MakeBoard(pads));
+        RoutingSettings settings;
+        RoutingResult result = core.Route(settings, {1, 2});
+        CheckResult(*core.getPcbData(), result, 2, settings);
+        CHECK(result.success);
+        CheckConnected(*core.getPcbData(), {1, 2}, result);
+    }
+    SECTION("one layer: one net must detour around the other's pad")
+    {
+        AutorouterCore core;
+        core.setPcbData(MakeBoard(pads));
+        RoutingSettings settings;
+        settings.allowed_layers = LayerBit(0);
+        RoutingResult result = core.Route(settings, {1, 2});
+        CheckResult(*core.getPcbData(), result, 2, settings);
+        CHECK(result.success);
+        CHECK(result.via_count == 0);
+        CheckConnected(*core.getPcbData(), {1, 2}, result);
+    }
+}
+
+TEST_CASE("Route: existing routing of the routed nets is replaced", "[core][routing]")
+{
+    AutorouterCore core;
+    core.setPcbData(MakeBoard(SmdPad("P1", 5, 15, 1) + SmdPad("P2", 35, 15, 1) +
+                              R"SX((segment (start 5 15) (end 5 20) (width 0.25) (layer "F.Cu") (net 1)))SX"));
+    RoutingResult result = core.Route(RoutingSettings{}, {1});
+    CHECK(result.success);
+    for (const auto& t : core.getPcbData()->GetTracks()) {
+        CHECK(t.autorouted);
+    }
+}
+
+TEST_CASE("Route: Thermal_Camera, all nets", "[core][routing][boards]")
+{
+    std::string error;
+    auto cached = LoadBoardCached(PcbFilePath("high_density_smd/Thermal_Camera.kicad_pcb"), &error);
+    INFO("Load error: " << error);
+    REQUIRE(cached != nullptr);
+
+    AutorouterCore core;
+    core.setPcbData(std::make_shared<PcbData>(*cached));
+    const std::vector<int> nets = core.getPcbData()->GetRoutableNetCodes();
+
+    std::vector<std::string> progress;
+    RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
+    settings.progress_callback = [&](const std::string& msg) { progress.push_back(msg); };
+    RoutingResult result = core.Route(settings, nets);
+
+    CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
+    CheckConnected(*core.getPcbData(), nets, result);
+    CHECK_FALSE(progress.empty());
+    // Name the failures, with their pads, to make regressions easy to inspect.
+    std::ostringstream failed;
+    for (int code : result.failed_nets) {
+        failed << "\n  " << core.getPcbData()->GetNetName(code) << ":";
+        for (const auto& pad : core.getPcbData()->GetPads()) {
+            if (pad.netCode == code) failed << " " << pad.footprintRef << "." << pad.number;
+        }
+    }
+    INFO("Failed nets:" << failed.str());
+    CHECK(result.nets_routed == result.nets_total);
+}
+
+// Full routes of every sample board. Hidden by default ([.]) because the
+// large boards take minutes in a Debug build; run with "[slow]" in Release.
+TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
 {
     for (const auto& path : DiscoverPcbFiles()) {
         SECTION(BoardTestName(path))
         {
+            auto cached = LoadBoardCached(path);
+            REQUIRE(cached != nullptr);
             AutorouterCore core;
-            LoadInto(core, path);
+            core.setPcbData(std::make_shared<PcbData>(*cached));
             const std::vector<int> nets = core.getPcbData()->GetRoutableNetCodes();
 
-            std::vector<std::string> progress;
-            RoutingSettings settings;
-            settings.progress_callback = [&](const std::string& msg) { progress.push_back(msg); };
-
+            const RoutingSettings settings = AutorouterCore::DefaultSettingsFor(*core.getPcbData());
             RoutingResult result = core.Route(settings, nets);
-            CheckPlausible(result, static_cast<int>(nets.size()));
-            CHECK_FALSE(progress.empty());
-        }
-    }
-}
-
-TEST_CASE("Route: each net on its own", "[core][routing][per-net]")
-{
-    for (const auto& path : DiscoverPcbFiles()) {
-        auto board = LoadBoardCached(path);
-        REQUIRE(board != nullptr);
-        for (int code : board->GetRoutableNetCodes()) {
-            SECTION(BoardTestName(path) + " / net " + std::to_string(code) + " " + board->GetNetName(code))
-            {
-                AutorouterCore core;
-                LoadInto(core, path);
-                CheckPlausible(core.Route(RoutingSettings{}, {code}), 1);
-            }
+            CheckResult(*core.getPcbData(), result, static_cast<int>(nets.size()), settings);
+            CheckConnected(*core.getPcbData(), nets, result);
+            WARN(BoardTestName(path) << ": " << result.message << " in " << result.time_ms / 1000.0 << " s");
         }
     }
 }
