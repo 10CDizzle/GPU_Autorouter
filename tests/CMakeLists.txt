@@ -9,6 +9,7 @@ add_executable(AutorouterTests
     BoardRegressionTests.cpp
     RoutingTests.cpp
     BoardCheckTests.cpp
+    JsonTests.cpp
 )
 
 # Absolute path of the sample boards, so tests run from any directory.

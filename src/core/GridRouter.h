@@ -52,14 +52,16 @@ private:
         std::vector<Vec2> padCenters;
         double span = 0.0;                            // half-perimeter of pad bounding box
         std::vector<std::vector<uint32_t>> paths;     // routed connections
-        std::vector<uint32_t> halo;                   // cells counted in m_usage
-        std::vector<uint32_t> viaHalo;                // planar cells counted in m_viaUsage
+        int ruleSet = 0;                              // index into m_grid's rule sets
+        NetRules rules;
+        std::vector<std::vector<uint32_t>> halo;      // per rule set: cells counted in m_usage[k]
+        std::vector<std::vector<uint32_t>> viaHalo;   // per rule set: cells counted in m_viaUsage[k]
         bool complete = false;
     };
 
     void PrepareJobs(const std::vector<int>& netCodes);
     /** True if the pad's own cells cannot reach open space (fixed obstacles only). */
-    bool IsHemmedIn(int net, const std::vector<uint32_t>& cells) const;
+    bool IsHemmedIn(int rs, int net, const std::vector<uint32_t>& cells) const;
     void AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob& job, std::vector<uint32_t>& terminals);
     void UseStubAt(NetJob& job, uint32_t cell);
     void RouteNet(NetJob& job, bool strict);
@@ -78,19 +80,24 @@ private:
     std::unique_ptr<AStarSearch> m_search;
     std::vector<NetJob> m_jobs;
 
-    std::vector<uint16_t> m_usage;    // 3D: track keep-outs of routed nets
-    std::vector<uint16_t> m_viaUsage; // 2D: where routed nets forbid via centres
+    // Per rule set k: where routed nets forbid track centrelines (3D) and via
+    // centres (2D) of nets routed with rule set k.
+    std::vector<std::vector<uint16_t>> m_usage;
+    std::vector<std::vector<uint16_t>> m_viaUsage;
     std::vector<float> m_history;
     float m_presentFactor = 0.5f;
 
     std::vector<uint32_t> m_haloStamp;   // 3D dedupe while claiming
     std::vector<uint32_t> m_planarStamp; // 2D dedupe while claiming
     uint32_t m_haloGeneration = 0;
-    // Keep-out disks, in cells. Radii are centre-to-centre distances.
-    std::vector<std::pair<int, int>> m_trackHalo;       // track -> other track centrelines
-    std::vector<std::pair<int, int>> m_viaHalo;         // via -> other track centrelines (all layers)
-    std::vector<std::pair<int, int>> m_trackViaBlock;   // track -> other via centres
-    std::vector<std::pair<int, int>> m_viaViaBlock;     // via -> other via centres
+    // Keep-out disks in cells, indexed [own rule set][other rule set]. Radii are
+    // centre-to-centre distances using the larger of the two clearances.
+    using Disk = std::vector<std::pair<int, int>>;
+    std::vector<std::vector<Disk>> m_trackHalo;     // track -> other track centrelines
+    std::vector<std::vector<Disk>> m_viaHalo;       // via -> other track centrelines (all layers)
+    std::vector<std::vector<Disk>> m_trackViaBlock; // track -> other via centres
+    std::vector<std::vector<Disk>> m_viaViaBlock;   // via -> other via centres
+    double m_maxClearance = 0.0;                    // largest clearance of any net (for escape checks)
 };
 
 #endif // CORE_GRID_ROUTER_H

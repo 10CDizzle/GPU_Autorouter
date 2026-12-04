@@ -264,6 +264,9 @@ TEST_CASE("Board: pic_programmer (KiCad 10, nets named on items)", "[core][board
     CHECK(board->GetTracks().size() == 370);
     CHECK(board->GetVias().size() == 6);
     CHECK(board->GetDesignRules().source == "pic_programmer.kicad_pro");
+    // GND and VCC match the POWER class's patterns.
+    CHECK(board->GetRulesForNet(board->FindNetCode("GND")).trackWidth == Approx(0.8));
+    CHECK(board->GetRulesForNet(board->FindNetCode("VCC")).trackWidth == Approx(0.8));
     for (const auto& t : board->GetTracks()) {
         CHECK(t.netCode != kNoNet);
     }
@@ -275,6 +278,10 @@ TEST_CASE("Board: RoyalBlue54L-Feather (8 layers)", "[core][boards]")
     CHECK(board->GetCopperLayerNames() == std::vector<std::string>{"F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu",
                                                                     "In5.Cu", "In6.Cu", "B.Cu"});
     CHECK(board->GetPads().size() == 398);
+    // The debugger USB pair is assigned to USB_DIFF explicitly (the project also lists a
+    // stale /USB/D+ assignment for a net that no longer exists, which is ignored).
+    CHECK(board->GetRulesForNet(board->FindNetCode("/Debugger/D+")).trackWidth == Approx(0.125));
+    CHECK(board->GetRulesForNet(board->FindNetCode("/Debugger/D-")).clearance == Approx(0.2032));
     CHECK(board->GetRoutableNetCodes().size() == 69);
     bool innerTrack = false;
     for (const auto& t : board->GetTracks()) innerTrack |= (t.layer > 0 && t.layer < 7);
@@ -289,4 +296,13 @@ TEST_CASE("Board: no_nets", "[core][boards]")
     for (const auto& pad : board->GetPads()) {
         CHECK(pad.netCode == kNoNet);
     }
+}
+
+TEST_CASE("Board: interf_u net classes", "[core][boards]")
+{
+    auto board = Load("medium_density/interf_u.kicad_pcb");
+    REQUIRE(board->GetNetClasses().size() == 2);
+    CHECK(board->GetDesignRules().trackWidth == Approx(0.4));
+    CHECK(board->GetRulesForNet(board->FindNetCode("GND")).trackWidth == Approx(0.5));
+    CHECK(board->GetRulesForNet(board->FindNetCode("VCC")).viaDiameter == Approx(1.6));
 }

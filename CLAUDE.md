@@ -101,15 +101,25 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
 `AutorouterCore::Route(settings, netCodes)` removes the existing tracks/vias of those nets
 (`remove_existing_routing`) and runs `GridRouter`, which adds `autorouted` tracks and vias to `PcbData`.
 
-- `RoutingGrid`: flat 3D arrays (x, y, copper layer) over the outline bbox. Fixed obstacles (pads,
-  remaining copper, outline + edge clearance, keepouts) are rasterised grown by
-  clearance + track_width/2 (+0.2 pitch margin) into `TrackOwner` (0 free, net code, -1 blocked);
-  a 2D `ViaOwner` map is grown by clearance + via_diameter/2. `PadNet` lets a net enter its own pads.
+- Net classes: `PcbData` holds `NetClass`es (index 0 = Default) and a net -> class map, from KiCad 4/5
+  `net_class`/`add_net` or the `.kicad_pro` (`PcbParser::ApplyProjectFile`: KiCad 6 per-class `nets`,
+  `netclass_assignments`, wildcard `netclass_patterns`; explicit beats pattern). `RulesForNet()` gives
+  a net's `NetRules` (settings' rules for Default nets, the class's otherwise if `use_net_classes`).
+  Pair clearance = max of the two nets' clearances.
+- `RoutingGrid`: flat 3D arrays (x, y, copper layer) over the outline bbox, one obstacle map per
+  *rule set* (distinct `NetRules` among routed nets). Fixed obstacles (pads, remaining copper,
+  outline + edge clearance, keepouts) are grown by pair clearance + track_width/2 (+0.2 pitch margin)
+  into `TrackOwner(rs)` (0 free, net code, -1 blocked); 2D `ViaOwner(rs)` is grown by pair clearance +
+  via_diameter/2. `PadNet` lets a net enter its own pads.
 - `PathSearch` / `AStarSearch`: A* over cells with 8-way moves and through-via layer changes; the
-  interface is where a CUDA back end plugs in. Costs come from `SearchCosts` (usage, via usage, history).
+  interface is where a CUDA back end plugs in. Costs come from `SearchCosts` (usage, via usage, history,
+  rule set). `bend_cost` (default 0.2 mm per 45 deg, judged from the parent's direction) straightens
+  routes; `preferred_directions` (default off: it added vias and lowered completion on the samples)
+  penalises moves against a layer's axis.
 - `GridRouter`: PathFinder-style negotiated congestion. Nets (shortest first) grow as trees, pad by
-  pad. Each routed net claims keep-out "halos" in `m_usage` (3D, track centrelines) and `m_viaUsage`
-  (2D, via centres), with a 0.5 pitch margin for diagonal steps. Conflicting nets are ripped up and
+  pad. Each routed net claims keep-out "halos" into every rule set's `m_usage[k]` (3D, track
+  centrelines) and `m_viaUsage[k]` (2D, via centres), sized for the pair, with a 0.5 pitch margin
+  for diagonal steps; a search only reads its own rule set's maps. Conflicting nets are ripped up and
   rerouted for `routing_passes` with growing present/history costs, then a final strict pass treats
   halos as hard obstacles so the output is clearance-clean.
 - Hemmed-in pads (fine pitch, e.g. USB-C at 0.5 mm) get off-grid escape stubs checked exactly with
@@ -119,7 +129,10 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
 - `BoardCheck`: independent clearance check and connectivity check (`IsNetConnected`) used to
   validate router output; keep it independent of the grid.
 
-Status (Release): Thermal_Camera 49/49 nets in ~0.9 s; A64 358/411 nets in ~117 s, clean and connected.
+Status (Release, see the `[slow]` test baselines): 100% on Thermal_Camera, ecc83, pic_programmer,
+StickHub; interf_u 108/110; RoyalBlue 47/69; A64 371/411 in ~325 s (bend cost: ~120 s without it,
+but 358 nets). All clearance-clean and connected. Tune with `RouteBoard --bend-cost/--via-cost/
+--directions/--no-net-classes`.
 Copper zones are ignored (not obstacles, not connections); blind vias and keeping pre-routes are not
 supported yet.
 

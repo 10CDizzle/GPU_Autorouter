@@ -143,15 +143,23 @@ int FirstSharedLayer(LayerMask a, LayerMask b)
 
 std::vector<ClearanceViolation> CheckRoutedClearances(const PcbData& board, double clearance, double tolerance)
 {
+    return CheckRoutedClearances(board, [clearance](int) { return clearance; }, tolerance);
+}
+
+std::vector<ClearanceViolation> CheckRoutedClearances(const PcbData& board, const ClearanceOfNet& clearanceOf,
+                                                      double tolerance)
+{
     std::vector<ClearanceViolation> violations;
     const auto items = CollectCopper(board);
     SpatialHash hash(items, 1.0);
+    double maxClearance = clearanceOf(kNoNet);
+    for (const auto& net : board.GetNets()) maxClearance = std::max(maxClearance, clearanceOf(net.code));
 
     for (int i = 0; i < static_cast<int>(items.size()); ++i) {
         const CopperItem& routed = items[i];
         if (!routed.autorouted) continue;
         BBox search = routed.box;
-        search.Inflate(clearance);
+        search.Inflate(maxClearance);
         hash.Query(search, [&](int j) {
             const CopperItem& other = items[j];
             if (j == i || other.net == routed.net) return;
@@ -159,6 +167,7 @@ std::vector<ClearanceViolation> CheckRoutedClearances(const PcbData& board, doub
             const int layer = FirstSharedLayer(routed.layers, other.layers);
             if (layer < 0) return;
             const double gap = Gap(routed, other);
+            const double clearance = std::max(clearanceOf(routed.net), clearanceOf(other.net));
             if (gap >= clearance - tolerance) return;
 
             ClearanceViolation v;

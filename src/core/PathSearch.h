@@ -6,6 +6,7 @@
 // A CUDA wavefront back end can implement the same interface later.
 
 #include "core/RoutingGrid.h"
+#include <array>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -17,6 +18,7 @@ struct SearchCosts {
     const float* history = nullptr;     // accumulated congestion history
     float presentFactor = 0.5f;      // weight of current congestion
     bool strict = false;             // if true, covered cells are impassable
+    int ruleSet = 0;                 // which of the grid's rule sets the net is routed with
 };
 
 class PathSearch {
@@ -58,6 +60,8 @@ private:
 
     const RoutingGrid& m_grid;
     float m_viaCost;
+    float m_bendCost;
+    std::vector<std::array<float, 8>> m_directionFactor; // per layer, per step direction
 
     // Search scratch space, reset lazily with generation stamps.
     std::vector<float> m_g;

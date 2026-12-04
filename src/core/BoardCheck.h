@@ -5,6 +5,7 @@
 // the tests to validate router output, and usable as a simple DRC.
 
 #include "core/PcbData.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,11 +25,18 @@ struct ClearanceViolation {
     std::string description;
 };
 
+/** Clearance a net requires, e.g. from its net class. */
+using ClearanceOfNet = std::function<double(int netCode)>;
+
 /**
  * Checks every autorouted track and via against all copper of other nets
- * (pads, tracks, vias) on shared layers. Gaps smaller than
- * `clearance - tolerance` are reported.
+ * (pads, tracks, vias) on shared layers. A pair needs the larger of the two
+ * nets' clearances; gaps smaller than that minus `tolerance` are reported.
  */
+std::vector<ClearanceViolation> CheckRoutedClearances(const PcbData& board, const ClearanceOfNet& clearanceOf,
+                                                      double tolerance = 0.005);
+
+/** Same, with one clearance for every net. */
 std::vector<ClearanceViolation> CheckRoutedClearances(const PcbData& board, double clearance,
                                                       double tolerance = 0.005);
 

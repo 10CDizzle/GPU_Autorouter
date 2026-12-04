@@ -6,19 +6,52 @@
 #include <string>
 #include <vector>
 
-struct RoutingSettings {
-    /** Rip-up-and-reroute iterations of the negotiated-congestion loop. */
-    int routing_passes = 10;
-
-    // Design rules (millimetres). Applied uniformly to every routed net.
-    double grid_pitch = 0.1;
+/** The design rules one net is routed with. */
+struct NetRules {
     double track_width = 0.2;
     double clearance = 0.15;
     double via_diameter = 0.6;
     double via_drill = 0.3;
 
+    bool operator==(const NetRules& o) const
+    {
+        return track_width == o.track_width && clearance == o.clearance && via_diameter == o.via_diameter &&
+               via_drill == o.via_drill;
+    }
+};
+
+struct RoutingSettings {
+    /** Rip-up-and-reroute iterations of the negotiated-congestion loop. */
+    int routing_passes = 10;
+
+    double grid_pitch = 0.1;
+
+    // Rules for nets in the board's Default net class (millimetres).
+    double track_width = 0.2;
+    double clearance = 0.15;
+    double via_diameter = 0.6;
+    double via_drill = 0.3;
+
+    /**
+     * Nets in the board's other net classes use those classes' rules. When
+     * false, every net uses the rules above.
+     */
+    bool use_net_classes = true;
+
     /** Extra cost of a via, expressed as millimetres of track. */
     double via_cost = 1.0;
+
+    /** Extra cost of each 45-degree change of direction (mm of track). Straightens routes. */
+    double bend_cost = 0.2;
+
+    /**
+     * Give each layer a preferred direction (top horizontal, then alternating)
+     * and make moves against it cost `wrong_way_factor` times as much.
+     * Off by default: on the sample boards it added vias and lowered completion
+     * (see tools/RouteBoard --no-directions experiments in the commit history).
+     */
+    bool preferred_directions = false;
+    double wrong_way_factor = 1.5;
 
     /** Copper layers the router may use (bit i = layer i). */
     LayerMask allowed_layers = ~LayerMask(0);
@@ -48,5 +81,8 @@ struct RoutingResult {
     int passes_used = 0;
     std::vector<int> failed_nets;    // net codes that could not be completed
 };
+
+/** Rules for a net: its net class's (if enabled and not Default), else the settings'. */
+NetRules RulesForNet(const PcbData& board, const RoutingSettings& settings, int netCode);
 
 #endif // CORE_ROUTING_TYPES_H

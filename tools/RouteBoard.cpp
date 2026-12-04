@@ -1,6 +1,7 @@
 // RouteBoard: command-line driver for the core library (no wxWidgets).
 //
 //   RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]
+//              [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions] [--no-net-classes]
 //
 // Prints a summary of the board, routes every routable net with the board's
 // own design rules, checks the result (clearance + connectivity) and writes
@@ -22,7 +23,9 @@ namespace fs = std::filesystem;
 namespace {
 int Usage()
 {
-    std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n";
+    std::cerr << "usage: RouteBoard <board.kicad_pcb> [--out-dir DIR] [--passes N] [--pitch MM] [--no-route]\n"
+                 "                  [--via-cost MM] [--bend-cost MM] [--wrong-way F] [--directions|--no-directions]\n"
+                 "                  [--no-net-classes]\n";
     return 2;
 }
 
@@ -42,12 +45,21 @@ int main(int argc, char** argv)
     int passes = -1;
     double pitch = -1.0;
     bool route = true;
+    double viaCost = -1, bendCost = -1, wrongWay = -1;
+    int directions = -1; // -1: keep the default, 0: off, 1: on
+    bool netClasses = true;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--out-dir" && i + 1 < argc) outDir = fs::u8path(argv[++i]);
         else if (arg == "--passes" && i + 1 < argc) passes = std::atoi(argv[++i]);
         else if (arg == "--pitch" && i + 1 < argc) pitch = std::atof(argv[++i]);
         else if (arg == "--no-route") route = false;
+        else if (arg == "--via-cost" && i + 1 < argc) viaCost = std::atof(argv[++i]);
+        else if (arg == "--bend-cost" && i + 1 < argc) bendCost = std::atof(argv[++i]);
+        else if (arg == "--wrong-way" && i + 1 < argc) wrongWay = std::atof(argv[++i]);
+        else if (arg == "--no-directions") directions = 0;
+        else if (arg == "--directions") directions = 1;
+        else if (arg == "--no-net-classes") netClasses = false;
         else return Usage();
     }
 
@@ -88,6 +100,11 @@ int main(int argc, char** argv)
     RoutingSettings settings = AutorouterCore::DefaultSettingsFor(board);
     if (passes > 0) settings.routing_passes = passes;
     if (pitch > 0) settings.grid_pitch = pitch;
+    if (viaCost >= 0) settings.via_cost = viaCost;
+    if (bendCost >= 0) settings.bend_cost = bendCost;
+    if (wrongWay >= 0) settings.wrong_way_factor = wrongWay;
+    if (directions >= 0) settings.preferred_directions = directions == 1;
+    settings.use_net_classes = netClasses;
     settings.progress_callback = [](const std::string& msg) { std::cout << "  " << msg << "\n"; };
     std::cout << "Routing: " << nets.size() << " nets, grid " << Fmt("%.3f", settings.grid_pitch) << " mm, "
               << settings.routing_passes << " passes\n";
@@ -95,7 +112,8 @@ int main(int argc, char** argv)
 
     // --- Check -----------------------------------------------------------
     int violations = 0, padEntry = 0, disconnected = 0;
-    for (const auto& v : CheckRoutedClearances(board, settings.clearance)) {
+    auto clearanceOf = [&](int net) { return RulesForNet(board, settings, net).clearance; };
+    for (const auto& v : CheckRoutedClearances(board, clearanceOf)) {
         (v.atPadEntry ? padEntry : violations)++;
     }
     std::vector<int> unrouted = result.failed_nets;

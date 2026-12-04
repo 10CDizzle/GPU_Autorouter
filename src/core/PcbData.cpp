@@ -98,7 +98,8 @@ PcbData::PcbData()
 void PcbData::Clear()
 {
     m_copperLayers = {"F.Cu", "B.Cu"};
-    m_rules = DesignRules{};
+    m_netClasses = {NetClass{"Default", DesignRules{}}};
+    m_netClassOfNet.clear();
     m_nets.clear();
     m_netIndexByCode.clear();
     m_tracks.clear();
@@ -108,6 +109,40 @@ void PcbData::Clear()
     m_outline.clear();
     m_outlineBox = BBox{};
     m_itemBox = BBox{};
+}
+
+int PcbData::AddNetClass(const NetClass& netClass)
+{
+    const int existing = FindNetClass(netClass.name);
+    if (existing >= 0) {
+        m_netClasses[existing].rules = netClass.rules;
+        return existing;
+    }
+    m_netClasses.push_back(netClass);
+    return static_cast<int>(m_netClasses.size()) - 1;
+}
+
+int PcbData::FindNetClass(const std::string& name) const
+{
+    for (size_t i = 0; i < m_netClasses.size(); ++i) {
+        if (m_netClasses[i].name == name) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void PcbData::AssignNetClass(int netCode, int classIndex)
+{
+    if (classIndex <= 0 || classIndex >= static_cast<int>(m_netClasses.size())) {
+        m_netClassOfNet.erase(netCode);
+    } else {
+        m_netClassOfNet[netCode] = classIndex;
+    }
+}
+
+int PcbData::GetNetClassIndex(int netCode) const
+{
+    auto it = m_netClassOfNet.find(netCode);
+    return it == m_netClassOfNet.end() ? 0 : it->second;
 }
 
 void PcbData::SetCopperLayers(std::vector<std::string> names)

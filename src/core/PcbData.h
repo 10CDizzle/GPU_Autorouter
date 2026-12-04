@@ -104,6 +104,12 @@ struct DesignRules {
     std::string source;
 };
 
+/** A named set of design rules that nets are assigned to. */
+struct NetClass {
+    std::string name;
+    DesignRules rules;
+};
+
 /** One straight piece of the board outline (Edge.Cuts), arcs tessellated. */
 struct PcbOutlineEdge {
     Vec2 start;
@@ -126,9 +132,21 @@ public:
     int FindCopperLayer(const std::string& name) const;
     LayerMask GetAllCopperLayers() const;
 
-    // --- Design rules -----------------------------------------------------
-    void SetDesignRules(const DesignRules& rules) { m_rules = rules; }
-    const DesignRules& GetDesignRules() const { return m_rules; }
+    // --- Design rules and net classes ----------------------------------------
+    // Class 0 is always "Default"; nets not assigned elsewhere use it.
+    /** Rules of the Default net class. */
+    void SetDesignRules(const DesignRules& rules) { m_netClasses[0].rules = rules; }
+    const DesignRules& GetDesignRules() const { return m_netClasses[0].rules; }
+
+    const std::vector<NetClass>& GetNetClasses() const { return m_netClasses; }
+    /** Adds a class, or replaces the rules of an existing class of that name. Returns its index. */
+    int AddNetClass(const NetClass& netClass);
+    /** Index of a class by name (case-sensitive), or -1. */
+    int FindNetClass(const std::string& name) const;
+    void AssignNetClass(int netCode, int classIndex);
+    /** Index of the net's class (0 = Default). */
+    int GetNetClassIndex(int netCode) const;
+    const DesignRules& GetRulesForNet(int netCode) const { return m_netClasses[GetNetClassIndex(netCode)].rules; }
 
     // --- Nets -------------------------------------------------------------
     /** Declares a net. Re-declaring a code replaces its name. */
@@ -166,7 +184,8 @@ public:
 
 private:
     std::vector<std::string> m_copperLayers;
-    DesignRules m_rules;
+    std::vector<NetClass> m_netClasses;               // [0] = Default
+    std::unordered_map<int, int> m_netClassOfNet;     // net code -> class index
     std::vector<PcbNet> m_nets;
     std::unordered_map<int, size_t> m_netIndexByCode;
 

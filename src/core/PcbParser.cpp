@@ -1,4 +1,5 @@
 #include "core/PcbParser.h"
+#include "core/Json.h"
 #include "core/PcbData.h"
 #include "kicad/KicadPcb.h"
 #include "kicad/Sexp.h"
@@ -9,7 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include <regex>
+#include <unordered_map>
 #include <sstream>
 
 namespace {
@@ -148,18 +149,25 @@ private:
         m_out.AddNet(*code, name ? *name : std::string());
     }
 
-    // KiCad 4/5: (net_class Default "desc" (clearance c) (trace_width w) (via_dia d) (via_drill h) ...)
+    // KiCad 4/5: (net_class NAME "desc" (clearance c) (trace_width w) (via_dia d) (via_drill h)
+    //                       (add_net A) (add_net B) ...)
     void ReadNetClass(const SexpNode& node)
     {
         const std::string* name = node.atomAt(1);
-        if (!name || *name != "Default") return;
-        DesignRules rules = m_out.GetDesignRules();
-        if (auto v = readScalar(node, "clearance")) rules.clearance = *v;
-        if (auto v = readScalar(node, "trace_width")) rules.trackWidth = *v;
-        if (auto v = readScalar(node, "via_dia")) rules.viaDiameter = *v;
-        if (auto v = readScalar(node, "via_drill")) rules.viaDrill = *v;
-        rules.source = "net_class Default";
-        m_out.SetDesignRules(rules);
+        if (!name) return;
+        NetClass netClass;
+        netClass.name = *name;
+        netClass.rules = m_out.GetDesignRules(); // unspecified values follow Default
+        if (auto v = readScalar(node, "clearance")) netClass.rules.clearance = *v;
+        if (auto v = readScalar(node, "trace_width")) netClass.rules.trackWidth = *v;
+        if (auto v = readScalar(node, "via_dia")) netClass.rules.viaDiameter = *v;
+        if (auto v = readScalar(node, "via_drill")) netClass.rules.viaDrill = *v;
+        netClass.rules.source = "net_class " + *name;
+        const int index = m_out.AddNetClass(netClass);
+        for (const SexpNode* add : node.findAll("add_net")) {
+            const int code = add->atomAt(1) ? m_out.FindNetCode(*add->atomAt(1)) : -1;
+            if (code >= 0) m_out.AssignNetClass(code, index);
+        }
     }
 
     // Net reference on an item: (net 3), (net 3 "GND"), or by name (net "GND").
@@ -428,70 +436,27 @@ private:
     PcbData& m_out;
 };
 
-/**
- * KiCad 6+ keeps net classes in the project file (JSON) next to the board:
- * net_settings.classes[name == "Default"].{clearance, track_width, via_diameter, via_drill}.
- * A targeted scan is enough here; returns false if anything is missing.
- */
-bool ReadProjectRules(const std::filesystem::path& projectPath, DesignRules& rules)
+/** KiCad-style wildcard match ('*' and '?'), whole string, ASCII case-insensitive. */
+bool WildcardMatch(const std::string& pattern, const std::string& text)
 {
-    std::ifstream in(projectPath, std::ios::binary);
-    if (!in) return false;
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    const std::string text = buffer.str();
-
-    size_t pos = text.find("\"net_settings\"");
-    if (pos == std::string::npos) return false;
-    pos = text.find("\"classes\"", pos);
-    if (pos == std::string::npos) return false;
-    pos = text.find('[', pos);
-    if (pos == std::string::npos) return false;
-
-    // Walk the objects of the classes array, honouring strings.
-    const std::regex isDefault(R"re("name"\s*:\s*"Default")re");
-    for (size_t i = pos + 1; i < text.size() && text[i] != ']'; ++i) {
-        if (text[i] != '{') continue;
-        int depth = 0;
-        bool inString = false;
-        size_t end = i;
-        for (; end < text.size(); ++end) {
-            const char c = text[end];
-            if (inString) {
-                if (c == '\\') ++end; // skip the escaped character
-                else if (c == '"') inString = false;
-            } else if (c == '"') {
-                inString = true;
-            } else if (c == '{') {
-                ++depth;
-            } else if (c == '}' && --depth == 0) {
-                break;
-            }
-        }
-        const std::string object = text.substr(i, end - i + 1);
-        i = end;
-        if (!std::regex_search(object, isDefault)) continue;
-
-        auto number = [&](const char* key, double& out) {
-            const std::regex re(std::string("\"") + key + R"re("\s*:\s*([-+0-9.eE]+))re");
-            std::smatch m;
-            if (!std::regex_search(object, m, re)) return false;
-            const std::string digits = m[1].str();
-            const auto value = toDouble(&digits);
-            if (!value) return false;
-            out = *value;
-            return true;
-        };
-        DesignRules found = rules;
-        if (!number("clearance", found.clearance) || !number("track_width", found.trackWidth) ||
-            !number("via_diameter", found.viaDiameter) || !number("via_drill", found.viaDrill)) {
+    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    size_t p = 0, t = 0, star = std::string::npos, mark = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || lower(pattern[p]) == lower(text[t]))) {
+            ++p;
+            ++t;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            mark = t;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            t = ++mark;
+        } else {
             return false;
         }
-        found.source = projectPath.filename().u8string();
-        rules = found;
-        return true;
     }
-    return false;
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
 }
 
 std::shared_ptr<PcbData> BuildBoard(const KicadPcb& file, bool loaded, std::string& error)
@@ -512,17 +477,101 @@ std::shared_ptr<PcbData> BuildBoard(const KicadPcb& file, bool loaded, std::stri
 
 } // namespace
 
+bool PcbParser::ApplyProjectFile(PcbData& board, const std::string& projectJson, const std::string& sourceName,
+                                 std::string* error)
+{
+    JsonValue root;
+    std::string parseError;
+    if (!ParseJson(projectJson, root, parseError)) {
+        if (error) *error = parseError;
+        return false;
+    }
+    const JsonValue* settings = root.Find("net_settings");
+    const JsonValue* classes = settings ? settings->Find("classes") : nullptr;
+    if (!classes || !classes->IsArray()) return true; // nothing to apply
+
+    // Classes. Values a class leaves out follow Default.
+    std::vector<std::pair<int, std::string>> explicitNets; // (class, net name) from KiCad 6 "nets" lists
+    const JsonValue* defaultClass = nullptr;
+    for (const JsonValue& c : classes->array) {
+        if (c.StringOr("name", "") == "Default") defaultClass = &c;
+    }
+    auto rulesFrom = [&](const JsonValue& c, const DesignRules& base) {
+        DesignRules r = base;
+        r.clearance = c.NumberOr("clearance", r.clearance);
+        r.trackWidth = c.NumberOr("track_width", r.trackWidth);
+        r.viaDiameter = c.NumberOr("via_diameter", r.viaDiameter);
+        r.viaDrill = c.NumberOr("via_drill", r.viaDrill);
+        r.source = sourceName;
+        return r;
+    };
+    if (defaultClass) board.SetDesignRules(rulesFrom(*defaultClass, board.GetDesignRules()));
+    for (const JsonValue& c : classes->array) {
+        const std::string name = c.StringOr("name", "");
+        if (name.empty()) continue;
+        const int index = name == "Default" ? 0 : board.AddNetClass({name, rulesFrom(c, board.GetDesignRules())});
+        if (const JsonValue* nets = c.Find("nets"); nets && nets->IsArray()) {
+            for (const JsonValue& n : nets->array) {
+                if (n.IsString()) explicitNets.emplace_back(index, n.string);
+            }
+        }
+    }
+
+    // Assignments: explicit ones first, then the first matching pattern.
+    std::unordered_map<std::string, int> assigned;
+    for (const auto& [index, name] : explicitNets) assigned.emplace(name, index);
+    if (const JsonValue* map = settings->Find("netclass_assignments"); map && map->IsObject()) {
+        for (const auto& [net, value] : map->object) {
+            // KiCad 7: "net": "Class"; KiCad 8+: "net": ["Class", ...] (first wins).
+            const JsonValue* first = value.IsArray() ? (value.array.empty() ? nullptr : &value.array[0]) : &value;
+            if (!first || !first->IsString()) continue;
+            const int index = board.FindNetClass(first->string);
+            if (index >= 0) assigned.emplace(net, index);
+        }
+    }
+    std::vector<std::pair<std::string, int>> patterns;
+    if (const JsonValue* list = settings->Find("netclass_patterns"); list && list->IsArray()) {
+        for (const JsonValue& entry : list->array) {
+            const int index = board.FindNetClass(entry.StringOr("netclass", ""));
+            const std::string pattern = entry.StringOr("pattern", "");
+            if (index >= 0 && !pattern.empty()) patterns.emplace_back(pattern, index);
+        }
+    }
+    for (const PcbNet& net : board.GetNets()) {
+        if (net.code == kNoNet) continue;
+        auto it = assigned.find(net.name);
+        if (it != assigned.end()) {
+            board.AssignNetClass(net.code, it->second);
+            continue;
+        }
+        for (const auto& [pattern, index] : patterns) {
+            if (WildcardMatch(pattern, net.name)) {
+                board.AssignNetClass(net.code, index);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 std::shared_ptr<PcbData> PcbParser::parseFile(const std::string& utf8Path)
 {
     KicadPcb file;
     const bool loaded = file.loadFromFile(utf8Path);
     auto board = BuildBoard(file, loaded, m_lastError);
     if (board) {
-        // KiCad 6+ projects keep the design rules next to the board.
+        // KiCad 6+ projects keep the net classes next to the board.
         auto project = std::filesystem::u8path(utf8Path);
         project.replace_extension(".kicad_pro");
-        DesignRules rules = board->GetDesignRules();
-        if (ReadProjectRules(project, rules)) board->SetDesignRules(rules);
+        std::ifstream in(project, std::ios::binary);
+        if (in) {
+            std::ostringstream text;
+            text << in.rdbuf();
+            std::string projectError;
+            if (!ApplyProjectFile(*board, text.str(), project.filename().u8string(), &projectError)) {
+                m_lastError = "Ignored " + project.filename().u8string() + ": " + projectError;
+            }
+        }
     }
     return board;
 }

@@ -71,6 +71,8 @@ const char* kLegacyBoard = R"SX((kicad_pcb (version 20171130) (host pcbnew 5.1.6
   (net 2 VCC)
   (net_class Default "This is the default net class." (clearance 0.1) (trace_width 0.127)
     (via_dia 0.4) (via_drill 0.2) (add_net GND) (add_net VCC))
+  (net_class Power "Supply nets" (clearance 0.3) (trace_width 0.6) (via_dia 1) (via_drill 0.5)
+    (add_net VCC))
   (module R_0603 (layer F.Cu) (tedit 0) (tstamp 0) (at 50 50 180)
     (fp_text reference R7 (at 0 0 180) (layer F.SilkS))
     (fp_line (start -2 -1) (end 2 -1) (layer F.SilkS) (width 0.12))
@@ -199,6 +201,13 @@ TEST_CASE("Parser (KiCad 4/5): legacy syntax", "[core][parser]")
     CHECK(rules.viaDrill == Approx(0.2));
     CHECK(rules.source == "net_class Default");
 
+    // A second class takes VCC over from Default.
+    REQUIRE(board->GetNetClasses().size() == 2);
+    CHECK(board->GetNetClasses()[1].name == "Power");
+    CHECK(board->GetRulesForNet(board->FindNetCode("VCC")).trackWidth == Approx(0.6));
+    CHECK(board->GetRulesForNet(board->FindNetCode("VCC")).clearance == Approx(0.3));
+    CHECK(board->GetRulesForNet(board->FindNetCode("GND")).trackWidth == Approx(0.127));
+
     // Copper layers ordered top to bottom whatever the file order.
     CHECK(board->GetCopperLayerNames() == std::vector<std::string>{"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"});
 
@@ -304,4 +313,50 @@ TEST_CASE("Parser (KiCad 10): nets named on items without a net table", "[core][
     CHECK(board->GetTracks()[0].netCode == 1);
     REQUIRE(board->GetVias().size() == 1);
     CHECK(board->GetVias()[0].netCode == 2);
+}
+
+TEST_CASE("Parser: project net classes, assignments and patterns", "[core][parser]")
+{
+    auto board = Parse(R"SX((kicad_pcb (version 20240108)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "GND") (net 2 "+3V3") (net 3 "+5V") (net 4 "USB_D+") (net 5 "SIG")
+  (net 6 "LEGACY") (net 7 "SPECIAL") (net 8 "+12V")
+))SX");
+    const std::string project = R"({
+  "board": {"design_settings": {"rules": {"min_clearance": 0.0}}},
+  "net_settings": {
+    "classes": [
+      {"name": "Default", "clearance": 0.2, "track_width": 0.25, "via_diameter": 0.8, "via_drill": 0.4},
+      {"name": "Power", "clearance": 0.3, "track_width": 1.0},
+      {"name": "Old", "track_width": 0.3, "nets": ["LEGACY"]}
+    ],
+    "netclass_assignments": {"USB_D+": ["Power"], "SPECIAL": "Old", "+12V": ["Old"]},
+    "netclass_patterns": [{"netclass": "Power", "pattern": "+*V*"}, {"netclass": "Old", "pattern": "gnd"}]
+  }
+})";
+    std::string error;
+    REQUIRE(PcbParser::ApplyProjectFile(*board, project, "test.kicad_pro", &error));
+
+    auto classOf = [&](const char* net) {
+        return board->GetNetClasses()[board->GetNetClassIndex(board->FindNetCode(net))].name;
+    };
+    CHECK(board->GetDesignRules().trackWidth == Approx(0.25));
+    CHECK(board->GetDesignRules().source == "test.kicad_pro");
+    CHECK(classOf("GND") == "Old");        // pattern, case-insensitive
+    CHECK(classOf("+3V3") == "Power");     // wildcard pattern
+    CHECK(classOf("+5V") == "Power");
+    CHECK(classOf("USB_D+") == "Power");   // KiCad 8 assignment (list)
+    CHECK(classOf("SPECIAL") == "Old");    // KiCad 7 assignment (string)
+    CHECK(classOf("LEGACY") == "Old");     // KiCad 6 per-class net list
+    CHECK(classOf("+12V") == "Old");       // explicit assignment beats the pattern
+    CHECK(classOf("SIG") == "Default");
+
+    // Values a class leaves out follow Default.
+    const DesignRules& power = board->GetRulesForNet(board->FindNetCode("+5V"));
+    CHECK(power.trackWidth == Approx(1.0));
+    CHECK(power.clearance == Approx(0.3));
+    CHECK(power.viaDiameter == Approx(0.8));
+
+    CHECK_FALSE(PcbParser::ApplyProjectFile(*board, "{ not json", "bad.kicad_pro", &error));
+    CHECK_FALSE(error.empty());
 }

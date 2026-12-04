@@ -40,5 +40,8 @@ private:
     wxSpinCtrlDouble* m_viaDrillCtrl;
     wxSpinCtrlDouble* m_gridPitchCtrl;
     wxSpinCtrlDouble* m_viaCostCtrl;
+    wxSpinCtrlDouble* m_bendCostCtrl;
+    wxCheckBox* m_netClassesCheck;
+    wxCheckBox* m_directionsCheck;
     wxCheckListBox* m_layerListBox;
 };

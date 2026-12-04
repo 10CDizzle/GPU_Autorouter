@@ -3,7 +3,9 @@
 add_library(AutorouterCore
     Geometry.cpp
     PcbData.cpp
+    Json.cpp
     PcbParser.cpp
+    RoutingTypes.cpp
     RoutingGrid.cpp
     PathSearch.cpp
     GridRouter.cpp

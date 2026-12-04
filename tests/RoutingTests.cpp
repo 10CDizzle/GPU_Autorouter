@@ -8,6 +8,7 @@
 #include "core/PcbParser.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <map>
 #include <sstream>
@@ -34,6 +35,15 @@ std::string SmdPad(const std::string& ref, double x, double y, int net)
     std::ostringstream s;
     s << "(footprint \"P\" (layer \"F.Cu\") (at " << x << " " << y << ") (property \"Reference\" \"" << ref
       << "\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (net " << net << ")))\n";
+    return s.str();
+}
+
+std::string ThPad(const std::string& ref, double x, double y, int net)
+{
+    std::ostringstream s;
+    s << "(footprint \"P\" (layer \"F.Cu\") (at " << x << " " << y << ") (property \"Reference\" \"" << ref
+      << "\") (pad \"1\" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers \"*.Cu\") (net " << net
+      << ")))";
     return s.str();
 }
 
@@ -76,7 +86,8 @@ void CheckResult(const PcbData& board, const RoutingResult& result, int netsRequ
     // No routed copper closer than the clearance to another net, except where
     // a track enters a pad narrower than itself.
     int padEntry = 0;
-    for (const auto& v : CheckRoutedClearances(board, settings.clearance)) {
+    auto clearanceOf = [&](int net) { return RulesForNet(board, settings, net).clearance; };
+    for (const auto& v : CheckRoutedClearances(board, clearanceOf)) {
         if (v.atPadEntry) {
             ++padEntry;
             continue;
@@ -236,6 +247,76 @@ TEST_CASE("Route: crossing nets negotiate", "[core][routing]")
     }
 }
 
+TEST_CASE("Route: nets use their net class rules", "[core][routing]")
+{
+    auto board = MakeBoard(SmdPad("A1", 5, 10, 1) + SmdPad("A2", 35, 10, 1) + SmdPad("B1", 5, 20, 2) +
+                           SmdPad("B2", 35, 20, 2));
+    DesignRules power;
+    power.trackWidth = 0.8;
+    power.clearance = 0.3;
+    power.viaDiameter = 1.0;
+    power.viaDrill = 0.5;
+    board->AssignNetClass(1, board->AddNetClass({"Power", power}));
+
+    SECTION("with net classes")
+    {
+        AutorouterCore core;
+        core.setPcbData(board);
+        RoutingSettings settings;
+        RoutingResult result = core.Route(settings, {1, 2});
+        CheckResult(*core.getPcbData(), result, 2, settings);
+        CHECK(result.success);
+        for (const PcbTrack* t : RoutedTracks(*core.getPcbData())) {
+            CHECK(t->width == Approx(t->netCode == 1 ? 0.8 : settings.track_width));
+        }
+    }
+    SECTION("net classes switched off")
+    {
+        AutorouterCore core;
+        core.setPcbData(board);
+        RoutingSettings settings;
+        settings.use_net_classes = false;
+        RoutingResult result = core.Route(settings, {1, 2});
+        CHECK(result.success);
+        for (const PcbTrack* t : RoutedTracks(*core.getPcbData())) {
+            CHECK(t->width == Approx(settings.track_width));
+        }
+    }
+}
+
+TEST_CASE("Route: the bend cost keeps routes straight", "[core][routing]")
+{
+    // A diagonal offset: ideally one 45-degree run plus one straight run.
+    AutorouterCore core;
+    core.setPcbData(MakeBoard(SmdPad("P1", 5, 5, 1) + SmdPad("P2", 32, 22, 1)));
+    RoutingSettings settings;
+    RoutingResult result = core.Route(settings, {1});
+    CHECK(result.success);
+    const auto tracks = RoutedTracks(*core.getPcbData());
+    INFO(tracks.size() << " segments");
+    CHECK(tracks.size() <= 3);
+}
+
+TEST_CASE("Route: preferred directions (optional) keep each layer to its axis", "[core][routing]")
+{
+    // Through-hole pads reach both layers: with directions on, the vertical
+    // connection should use B.Cu (vertical) and the horizontal one F.Cu.
+    AutorouterCore core;
+    core.setPcbData(MakeBoard(ThPad("V1", 20, 3, 1) + ThPad("V2", 20, 27, 1) + ThPad("H1", 3, 15, 2) +
+                              ThPad("H2", 37, 15, 2)));
+    RoutingSettings settings;
+    settings.preferred_directions = true;
+    RoutingResult result = core.Route(settings, {1, 2});
+    CheckResult(*core.getPcbData(), result, 2, settings);
+    CHECK(result.success);
+    for (const PcbTrack* t : RoutedTracks(*core.getPcbData())) {
+        const bool vertical = std::abs(t->end.x - t->start.x) < 1e-9;
+        const bool horizontal = std::abs(t->end.y - t->start.y) < 1e-9;
+        if (t->netCode == 1 && Distance(t->start, t->end) > 2.0) CHECK((vertical && t->layer == 1));
+        if (t->netCode == 2 && Distance(t->start, t->end) > 2.0) CHECK((horizontal && t->layer == 0));
+    }
+}
+
 TEST_CASE("Route: existing routing of the routed nets is replaced", "[core][routing]")
 {
     AutorouterCore core;
@@ -345,9 +426,9 @@ TEST_CASE("Route: every sample board, all nets", "[.][slow][routing][boards]")
             // Baseline: nets routed when this test was last updated. Raise these
             // as the router improves; a drop means a regression.
             static const std::map<std::string, int> kBaseline = {
-                {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 358}, {"ecc83-pp", 9},
-                {"pic_programmer", 34}, {"StickHub", 44},              {"interf_u", 102},
-                {"RoyalBlue54L-Feather", 45}, {"unroutable", 2},       {"no_nets", 0},
+                {"Thermal_Camera", 49}, {"A64-OlinuXino_Rev_D", 371}, {"ecc83-pp", 9},
+                {"pic_programmer", 34}, {"StickHub", 45},              {"interf_u", 108},
+                {"RoyalBlue54L-Feather", 47}, {"unroutable", 2},       {"no_nets", 0},
                 {"empty_board", 0},
             };
             const std::string stem = std::filesystem::u8path(path).stem().u8string();

@@ -47,7 +47,12 @@ AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNam
     m_viaDiameterCtrl = AddMillimetres(sizesPanel, sizesGrid, "Via diameter (mm):", defaults.via_diameter, 0.1, 5.0, 0.05);
     m_viaDrillCtrl = AddMillimetres(sizesPanel, sizesGrid, "Via drill (mm):", defaults.via_drill, 0.05, 4.0, 0.05);
     wxBoxSizer* sizesSizer = new wxBoxSizer(wxVERTICAL);
+    sizesSizer->Add(new wxStaticText(sizesPanel, wxID_ANY, "Rules for nets in the Default net class:"), 0,
+                    wxLEFT | wxRIGHT | wxTOP, 10);
     sizesSizer->Add(sizesGrid, 0, wxALL, 10);
+    m_netClassesCheck = new wxCheckBox(sizesPanel, wxID_ANY, "Nets in the board's other net classes use those classes' rules");
+    m_netClassesCheck->SetValue(defaults.use_net_classes);
+    sizesSizer->Add(m_netClassesCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
     sizesPanel->SetSizer(sizesSizer);
     m_notebook->AddPage(sizesPanel, "Sizes & Clearances");
 
@@ -69,8 +74,12 @@ AutorouterDialog::AutorouterDialog(wxWindow* parent, const wxArrayString& netNam
     wxFlexGridSizer* advancedGrid = new wxFlexGridSizer(2, 8, 10);
     m_gridPitchCtrl = AddMillimetres(advancedPanel, advancedGrid, "Grid pitch (mm):", defaults.grid_pitch, 0.02, 1.0, 0.01);
     m_viaCostCtrl = AddMillimetres(advancedPanel, advancedGrid, "Via cost (mm of track):", defaults.via_cost, 0.0, 50.0, 0.5);
+    m_bendCostCtrl = AddMillimetres(advancedPanel, advancedGrid, "Bend cost per 45 degrees (mm of track):", defaults.bend_cost, 0.0, 10.0, 0.05);
     wxBoxSizer* advancedSizer = new wxBoxSizer(wxVERTICAL);
     advancedSizer->Add(advancedGrid, 0, wxALL, 10);
+    m_directionsCheck = new wxCheckBox(advancedPanel, wxID_ANY, "Preferred layer directions (experimental)");
+    m_directionsCheck->SetValue(defaults.preferred_directions);
+    advancedSizer->Add(m_directionsCheck, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
     advancedSizer->Add(new wxStaticText(advancedPanel, wxID_ANY,
                                         "A finer grid fits more routes but uses more memory and time."),
                        0, wxLEFT | wxRIGHT, 10);
@@ -140,6 +149,9 @@ RoutingSettings AutorouterDialog::GetSettings() const
     s.via_drill = m_viaDrillCtrl->GetValue();
     s.grid_pitch = m_gridPitchCtrl->GetValue();
     s.via_cost = m_viaCostCtrl->GetValue();
+    s.bend_cost = m_bendCostCtrl->GetValue();
+    s.use_net_classes = m_netClassesCheck->GetValue();
+    s.preferred_directions = m_directionsCheck->GetValue();
 
     wxArrayInt layers;
     m_layerListBox->GetCheckedItems(layers);

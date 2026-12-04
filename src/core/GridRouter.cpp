@@ -40,32 +40,61 @@ RoutingResult GridRouter::Run(const std::vector<int>& netCodes)
     RoutingResult result;
     result.nets_total = static_cast<int>(netCodes.size());
 
+    // Distinct rule sets among the nets to route.
+    std::vector<NetRules> ruleSets;
+    for (int code : netCodes) {
+        const NetRules rules = RulesForNet(m_board, m_settings, code);
+        if (std::find(ruleSets.begin(), ruleSets.end(), rules) == ruleSets.end()) ruleSets.push_back(rules);
+    }
+    if (ruleSets.empty()) ruleSets.push_back(RulesForNet(m_board, m_settings, kNoNet));
+    m_maxClearance = 0.0;
+    for (const PcbNet& net : m_board.GetNets()) {
+        m_maxClearance = std::max(m_maxClearance, RulesForNet(m_board, m_settings, net.code).clearance);
+    }
+    m_maxClearance = std::max(m_maxClearance, m_settings.clearance);
+
     std::string error;
     Report("Building routing grid...");
-    if (!m_grid.Build(m_board, m_settings, error)) {
+    if (!m_grid.Build(m_board, m_settings, ruleSets, error)) {
         result.message = error;
         result.failed_nets = netCodes;
         return result;
     }
     Report("Grid " + std::to_string(m_grid.Width()) + " x " + std::to_string(m_grid.Height()) + " x " +
-           std::to_string(m_grid.Layers()) + " cells.");
+           std::to_string(m_grid.Layers()) + " cells, " + std::to_string(ruleSets.size()) + " rule set" +
+           (ruleSets.size() == 1 ? "." : "s."));
 
     const size_t cells = m_grid.CellCount();
-    m_usage.assign(cells, 0);
-    m_viaUsage.assign(static_cast<size_t>(m_grid.Width()) * m_grid.Height(), 0);
+    const size_t k = ruleSets.size();
+    m_usage.assign(k, std::vector<uint16_t>(cells, 0));
+    m_viaUsage.assign(k, std::vector<uint16_t>(m_grid.PlanarCount(), 0));
     m_history.assign(cells, 0.0f);
     m_haloStamp.assign(cells, 0);
-    m_planarStamp.assign(m_viaUsage.size(), 0);
+    m_planarStamp.assign(m_grid.PlanarCount(), 0);
     m_search = std::make_unique<AStarSearch>(m_grid, m_settings);
 
     const double pitch = m_grid.Pitch();
-    const double w = m_settings.track_width, c = m_settings.clearance;
-    const double viaR = m_settings.via_diameter * 0.5;
     const double margin = kDynamicMarginPitches * pitch;
-    m_trackHalo = DiskOffsets(w + c + margin, pitch);
-    m_viaHalo = DiskOffsets(viaR + c + w * 0.5 + margin, pitch);
-    m_trackViaBlock = m_viaHalo;
-    m_viaViaBlock = DiskOffsets(2.0 * viaR + c + margin, pitch);
+    auto table = [&](auto radius) {
+        std::vector<std::vector<Disk>> t(k, std::vector<Disk>(k));
+        for (size_t a = 0; a < k; ++a)
+            for (size_t b = 0; b < k; ++b)
+                t[a][b] = DiskOffsets(radius(ruleSets[a], ruleSets[b]) + margin, pitch);
+        return t;
+    };
+    auto clear = [](const NetRules& a, const NetRules& b) { return std::max(a.clearance, b.clearance); };
+    m_trackHalo = table([&](const NetRules& a, const NetRules& b) {
+        return a.track_width * 0.5 + b.track_width * 0.5 + clear(a, b);
+    });
+    m_viaHalo = table([&](const NetRules& a, const NetRules& b) {
+        return a.via_diameter * 0.5 + b.track_width * 0.5 + clear(a, b);
+    });
+    m_trackViaBlock = table([&](const NetRules& a, const NetRules& b) {
+        return a.track_width * 0.5 + b.via_diameter * 0.5 + clear(a, b);
+    });
+    m_viaViaBlock = table([&](const NetRules& a, const NetRules& b) {
+        return a.via_diameter * 0.5 + b.via_diameter * 0.5 + clear(a, b);
+    });
 
     PrepareJobs(netCodes);
 
@@ -149,6 +178,12 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
     for (int code : netCodes) {
         NetJob job;
         job.code = code;
+        job.rules = RulesForNet(m_board, m_settings, code);
+        for (int k = 0; k < m_grid.RuleSetCount(); ++k) {
+            if (m_grid.RuleSet(k) == job.rules) job.ruleSet = k;
+        }
+        job.halo.resize(m_grid.RuleSetCount());
+        job.viaHalo.resize(m_grid.RuleSetCount());
         BBox box;
         for (const PcbPad* pad : padsByNet[code]) {
             std::vector<uint32_t> terminals = m_grid.TerminalCells(*pad);
@@ -164,7 +199,7 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
                 stub.cells = {cell};
                 job.escapes.emplace(cell, std::move(stub));
             }
-            if (!terminals.empty() && IsHemmedIn(code, terminals)) {
+            if (!terminals.empty() && IsHemmedIn(job.ruleSet, code, terminals)) {
                 if (!copper) copper = std::make_unique<CopperIndex>(m_board);
                 const size_t before = job.escapes.size();
                 AddEscapes(*pad, *copper, job, terminals);
@@ -184,7 +219,7 @@ void GridRouter::PrepareJobs(const std::vector<int>& netCodes)
                      [](const NetJob& a, const NetJob& b) { return a.span < b.span; });
 }
 
-bool GridRouter::IsHemmedIn(int net, const std::vector<uint32_t>& cells) const
+bool GridRouter::IsHemmedIn(int rs, int net, const std::vector<uint32_t>& cells) const
 {
     // Bounded flood fill over cells this net may use, within each layer.
     std::unordered_set<uint32_t> seen(cells.begin(), cells.end());
@@ -199,7 +234,7 @@ bool GridRouter::IsHemmedIn(int net, const std::vector<uint32_t>& cells) const
                 const int x2 = x + dx, y2 = y + dy;
                 if ((dx == 0 && dy == 0) || x2 < 0 || y2 < 0 || x2 >= m_grid.Width() || y2 >= m_grid.Height()) continue;
                 const uint32_t n = m_grid.Index(x2, y2, l);
-                if (m_grid.TrackPassable(net, n) && seen.insert(n).second) frontier.push_back(n);
+                if (m_grid.TrackPassable(rs, net, n) && seen.insert(n).second) frontier.push_back(n);
             }
         }
     }
@@ -210,9 +245,11 @@ void GridRouter::AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob
                             std::vector<uint32_t>& terminals)
 {
     const double pitch = m_grid.Pitch();
-    const double halfWidth = m_settings.track_width * 0.5;
-    const double required = m_settings.clearance + 1e-3;
-    const double search = m_settings.clearance + m_settings.track_width;
+    // Exact checks use the largest clearance on the board: conservative for
+    // pairs with smaller rules, and escapes are short.
+    const double halfWidth = job.rules.track_width * 0.5;
+    const double required = std::max(job.rules.clearance, m_maxClearance) + 1e-3;
+    const double search = required + job.rules.track_width;
 
     struct Axis { Vec2 dir; double extent; };
     const Vec2 u = RotateKicad({1, 0}, pad.rotation), v = RotateKicad({0, 1}, pad.rotation);
@@ -227,7 +264,7 @@ void GridRouter::AddEscapes(const PcbPad& pad, const CopperIndex& copper, NetJob
                 m_grid.NearestCell(q, x, y);
                 const uint32_t cell = m_grid.Index(x, y, layer);
                 // Must be open space, not more of the pad itself.
-                if (!m_grid.TrackPassable(job.code, cell) || m_grid.PadNet()[cell] == job.code) continue;
+                if (!m_grid.TrackPassable(job.ruleSet, job.code, cell) || m_grid.PadNet()[cell] == job.code) continue;
                 const Vec2 c = m_grid.CellCenter(x, y);
                 if (copper.GapToOtherNets(pad.pos, q, halfWidth, LayerBit(layer), job.code, search) < required ||
                     copper.GapToOtherNets(q, c, halfWidth, LayerBit(layer), job.code, search) < required) {
@@ -276,8 +313,9 @@ void GridRouter::RouteNet(NetJob& job, bool strict)
     }
 
     SearchCosts costs;
-    costs.usage = m_usage.data();
-    costs.viaUsage = m_viaUsage.data();
+    costs.usage = m_usage[job.ruleSet].data();
+    costs.viaUsage = m_viaUsage[job.ruleSet].data();
+    costs.ruleSet = job.ruleSet;
     costs.history = m_history.data();
     costs.presentFactor = m_presentFactor;
     costs.strict = strict;
@@ -336,67 +374,77 @@ bool GridRouter::IsViaCell(const std::vector<uint32_t>& path, size_t i) const
 
 void GridRouter::ClaimHalo(NetJob& job)
 {
-    if (++m_haloGeneration == 0) {
-        std::fill(m_haloStamp.begin(), m_haloStamp.end(), 0);
-        m_haloGeneration = 1;
-    }
-    const uint32_t gen = m_haloGeneration;
     const int nx = m_grid.Width(), ny = m_grid.Height(), nl = m_grid.Layers();
+    const int a = job.ruleSet;
 
-    auto claimDisk = [&](int x, int y, int layer, const std::vector<std::pair<int, int>>& disk) {
-        for (const auto& [dx, dy] : disk) {
-            const int cx = x + dx, cy = y + dy;
-            if (cx < 0 || cy < 0 || cx >= nx || cy >= ny) continue;
-            const uint32_t cell = m_grid.Index(cx, cy, layer);
-            if (m_haloStamp[cell] == gen) continue;
-            m_haloStamp[cell] = gen;
-            job.halo.push_back(cell);
-            if (m_usage[cell] < std::numeric_limits<uint16_t>::max()) ++m_usage[cell];
+    // One claim per rule set k, sized for the pair (a, k).
+    for (int k = 0; k < m_grid.RuleSetCount(); ++k) {
+        if (++m_haloGeneration == 0) {
+            std::fill(m_haloStamp.begin(), m_haloStamp.end(), 0);
+            std::fill(m_planarStamp.begin(), m_planarStamp.end(), 0);
+            m_haloGeneration = 1;
         }
-    };
-    auto claimViaDisk = [&](int x, int y, const std::vector<std::pair<int, int>>& disk) {
-        for (const auto& [dx, dy] : disk) {
-            const int cx = x + dx, cy = y + dy;
-            if (cx < 0 || cy < 0 || cx >= nx || cy >= ny) continue;
-            const uint32_t cell = m_grid.PlanarIndex(cx, cy);
-            if (m_planarStamp[cell] == gen) continue;
-            m_planarStamp[cell] = gen;
-            job.viaHalo.push_back(cell);
-            if (m_viaUsage[cell] < std::numeric_limits<uint16_t>::max()) ++m_viaUsage[cell];
-        }
-    };
+        const uint32_t gen = m_haloGeneration;
+        std::vector<uint16_t>& usage = m_usage[k];
+        std::vector<uint16_t>& viaUsage = m_viaUsage[k];
 
-    for (const auto& path : job.paths) {
-        for (size_t i = 0; i < path.size(); ++i) {
-            const int x = m_grid.XOf(path[i]), y = m_grid.YOf(path[i]);
-            if (IsViaCell(path, i)) {
-                for (int l = 0; l < nl; ++l) claimDisk(x, y, l, m_viaHalo);
-                claimViaDisk(x, y, m_viaViaBlock);
-            } else {
-                claimDisk(x, y, m_grid.LayerOf(path[i]), m_trackHalo);
-                claimViaDisk(x, y, m_trackViaBlock);
+        auto claimDisk = [&](int x, int y, int layer, const Disk& disk) {
+            for (const auto& [dx, dy] : disk) {
+                const int cx = x + dx, cy = y + dy;
+                if (cx < 0 || cy < 0 || cx >= nx || cy >= ny) continue;
+                const uint32_t cell = m_grid.Index(cx, cy, layer);
+                if (m_haloStamp[cell] == gen) continue;
+                m_haloStamp[cell] = gen;
+                job.halo[k].push_back(cell);
+                if (usage[cell] < std::numeric_limits<uint16_t>::max()) ++usage[cell];
+            }
+        };
+        auto claimViaDisk = [&](int x, int y, const Disk& disk) {
+            for (const auto& [dx, dy] : disk) {
+                const int cx = x + dx, cy = y + dy;
+                if (cx < 0 || cy < 0 || cx >= nx || cy >= ny) continue;
+                const uint32_t cell = m_grid.PlanarIndex(cx, cy);
+                if (m_planarStamp[cell] == gen) continue;
+                m_planarStamp[cell] = gen;
+                job.viaHalo[k].push_back(cell);
+                if (viaUsage[cell] < std::numeric_limits<uint16_t>::max()) ++viaUsage[cell];
+            }
+        };
+
+        for (const auto& path : job.paths) {
+            for (size_t i = 0; i < path.size(); ++i) {
+                const int x = m_grid.XOf(path[i]), y = m_grid.YOf(path[i]);
+                if (IsViaCell(path, i)) {
+                    for (int l = 0; l < nl; ++l) claimDisk(x, y, l, m_viaHalo[a][k]);
+                    claimViaDisk(x, y, m_viaViaBlock[a][k]);
+                } else {
+                    claimDisk(x, y, m_grid.LayerOf(path[i]), m_trackHalo[a][k]);
+                    claimViaDisk(x, y, m_trackViaBlock[a][k]);
+                }
             }
         }
-    }
-    for (const auto& stub : job.usedStubs) {
-        for (uint32_t cell : stub.cells) {
-            const int x = m_grid.XOf(cell), y = m_grid.YOf(cell);
-            claimDisk(x, y, stub.layer, m_trackHalo);
-            claimViaDisk(x, y, m_trackViaBlock);
+        for (const auto& stub : job.usedStubs) {
+            for (uint32_t cell : stub.cells) {
+                const int x = m_grid.XOf(cell), y = m_grid.YOf(cell);
+                claimDisk(x, y, stub.layer, m_trackHalo[a][k]);
+                claimViaDisk(x, y, m_trackViaBlock[a][k]);
+            }
         }
     }
 }
 
 void GridRouter::RipUp(NetJob& job)
 {
-    for (uint32_t cell : job.halo) {
-        if (m_usage[cell] > 0) --m_usage[cell];
+    for (size_t k = 0; k < job.halo.size(); ++k) {
+        for (uint32_t cell : job.halo[k]) {
+            if (m_usage[k][cell] > 0) --m_usage[k][cell];
+        }
+        for (uint32_t cell : job.viaHalo[k]) {
+            if (m_viaUsage[k][cell] > 0) --m_viaUsage[k][cell];
+        }
+        job.halo[k].clear();
+        job.viaHalo[k].clear();
     }
-    for (uint32_t cell : job.viaHalo) {
-        if (m_viaUsage[cell] > 0) --m_viaUsage[cell];
-    }
-    job.halo.clear();
-    job.viaHalo.clear();
     job.usedStubs.clear();
     job.paths.clear();
     job.complete = false;
@@ -407,17 +455,19 @@ std::vector<uint32_t> GridRouter::ConflictCells(const NetJob& job) const
     // A net's own keep-outs cover its own path, so a count >= 2 means
     // another net's keep-out reaches this track cell or via site.
     std::vector<uint32_t> cells;
+    const std::vector<uint16_t>& usage = m_usage[job.ruleSet];
+    const std::vector<uint16_t>& viaUsage = m_viaUsage[job.ruleSet];
     for (const auto& path : job.paths) {
         for (size_t i = 0; i < path.size(); ++i) {
             const bool contested = IsViaCell(path, i)
-                ? m_viaUsage[m_grid.PlanarIndex(m_grid.XOf(path[i]), m_grid.YOf(path[i]))] >= 2
-                : m_usage[path[i]] >= 2;
+                ? viaUsage[m_grid.PlanarIndex(m_grid.XOf(path[i]), m_grid.YOf(path[i]))] >= 2
+                : usage[path[i]] >= 2;
             if (contested) cells.push_back(path[i]);
         }
     }
     for (const auto& stub : job.usedStubs) {
         for (uint32_t cell : stub.cells) {
-            if (m_usage[cell] >= 2) cells.push_back(cell);
+            if (usage[cell] >= 2) cells.push_back(cell);
         }
     }
     return cells;
@@ -425,7 +475,7 @@ std::vector<uint32_t> GridRouter::ConflictCells(const NetJob& job) const
 
 void GridRouter::Emit(const NetJob& job, RoutingResult& result)
 {
-    const double w = m_settings.track_width;
+    const double w = job.rules.track_width;
     std::set<std::pair<int, int>> viaSites;
 
     auto center = [&](uint32_t cell) { return m_grid.CellCenter(m_grid.XOf(cell), m_grid.YOf(cell)); };
@@ -445,8 +495,8 @@ void GridRouter::Emit(const NetJob& job, RoutingResult& result)
         if (!viaSites.insert({m_grid.XOf(cell), m_grid.YOf(cell)}).second) return;
         PcbVia v;
         v.pos = center(cell);
-        v.diameter = m_settings.via_diameter;
-        v.drill = m_settings.via_drill;
+        v.diameter = job.rules.via_diameter;
+        v.drill = job.rules.via_drill;
         v.startLayer = 0;
         v.endLayer = m_grid.Layers() - 1;
         v.netCode = job.code;

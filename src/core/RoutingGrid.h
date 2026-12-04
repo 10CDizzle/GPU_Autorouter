@@ -6,8 +6,11 @@
 // indexed by Index(x, y, layer) so the same data can be copied to a GPU.
 //
 // A cell answers "may the CENTRELINE of a track of net N pass through here?".
-// Obstacles are therefore rasterised grown by (clearance + track_width / 2),
-// and a separate 2D map is grown by (clearance + via_diameter / 2) for vias.
+// That depends on N's track width and clearance, so the grid keeps one
+// obstacle map per *rule set* (distinct NetRules among the routed nets):
+// obstacles are grown by (pair clearance + track_width / 2) for tracks, and a
+// 2D map per rule set is grown by (pair clearance + via_diameter / 2) for
+// vias. The pair clearance is the larger of the two nets' clearances.
 
 #include "core/PcbData.h"
 #include "core/RoutingTypes.h"
@@ -24,16 +27,20 @@ public:
 
     /**
      * Builds the grid and rasterises every copper item, the board outline and
-     * keepouts of `board`. Returns false (with `error`) if the grid would be
-     * unreasonably large.
+     * keepouts of `board` once per rule set. Returns false (with `error`) if
+     * the grid would be unreasonably large.
      */
-    bool Build(const PcbData& board, const RoutingSettings& settings, std::string& error);
+    bool Build(const PcbData& board, const RoutingSettings& settings, const std::vector<NetRules>& ruleSets,
+               std::string& error);
 
     int Width() const { return m_nx; }
     int Height() const { return m_ny; }
     int Layers() const { return m_nl; }
     double Pitch() const { return m_pitch; }
     size_t CellCount() const { return static_cast<size_t>(m_nx) * m_ny * m_nl; }
+    size_t PlanarCount() const { return static_cast<size_t>(m_nx) * m_ny; }
+    int RuleSetCount() const { return static_cast<int>(m_ruleSets.size()); }
+    const NetRules& RuleSet(int index) const { return m_ruleSets[index]; }
     LayerMask AllowedLayers() const { return m_allowed; }
     bool IsLayerAllowed(int layer) const { return IsOnLayer(m_allowed, layer); }
 
@@ -50,17 +57,17 @@ public:
     /** Nearest cell to a board position, clamped to the grid. */
     void NearestCell(Vec2 p, int& x, int& y) const;
 
-    /** May a track centreline of `net` occupy cell `idx`? (fixed obstacles only) */
-    bool TrackPassable(int net, uint32_t idx) const
+    /** May a track centreline of `net` (routed with rule set `rs`) occupy cell `idx`? (fixed obstacles only) */
+    bool TrackPassable(int rs, int net, uint32_t idx) const
     {
-        const int32_t owner = m_trackOwner[idx];
+        const int32_t owner = m_trackOwner[rs][idx];
         return owner == kFree || owner == net || m_padNet[idx] == net;
     }
 
-    /** May a through via of `net` be centred at (x, y)? (fixed obstacles only) */
-    bool ViaAllowed(int net, int x, int y) const
+    /** May a through via of `net` (rule set `rs`) be centred at (x, y)? (fixed obstacles only) */
+    bool ViaAllowed(int rs, int net, int x, int y) const
     {
-        const int32_t owner = m_viaOwner[PlanarIndex(x, y)];
+        const int32_t owner = m_viaOwner[rs][PlanarIndex(x, y)];
         return owner == kFree || owner == net;
     }
 
@@ -71,25 +78,28 @@ public:
     std::vector<uint32_t> TerminalCells(const PcbPad& pad) const;
 
     // Raw arrays, for search back ends (CPU now, GPU later).
-    const std::vector<int32_t>& TrackOwner() const { return m_trackOwner; }
+    const std::vector<int32_t>& TrackOwner(int rs) const { return m_trackOwner[rs]; }
+    const std::vector<int32_t>& ViaOwner(int rs) const { return m_viaOwner[rs]; }
     const std::vector<int32_t>& PadNet() const { return m_padNet; }
-    const std::vector<int32_t>& ViaOwner() const { return m_viaOwner; }
 
 private:
     template <typename Fn>
     void ForCellsIn(const BBox& box, Fn&& fn) const;
-    void MarkTrack(int layer, int x, int y, int net);
-    void MarkVia(int x, int y, int net);
-    void RasterizeOutline(const PcbData& board, const RoutingSettings& settings);
+    void MarkTrack(int rs, int layer, int x, int y, int net);
+    void MarkVia(int rs, int x, int y, int net);
+    void RasterizeRuleSet(const PcbData& board, const RoutingSettings& settings, int rs);
+    void RasterizePadInteriors(const PcbData& board);
+    void RasterizeOutline(const PcbData& board, int rs);
 
     int m_nx = 0, m_ny = 0, m_nl = 0;
     double m_pitch = 0.1;
     Vec2 m_origin;
     LayerMask m_allowed = 0;
+    std::vector<NetRules> m_ruleSets;
 
-    std::vector<int32_t> m_trackOwner; // nx*ny*nl
-    std::vector<int32_t> m_padNet;     // nx*ny*nl: net of the pad whose copper contains the cell
-    std::vector<int32_t> m_viaOwner;   // nx*ny
+    std::vector<std::vector<int32_t>> m_trackOwner; // per rule set: nx*ny*nl
+    std::vector<std::vector<int32_t>> m_viaOwner;   // per rule set: nx*ny
+    std::vector<int32_t> m_padNet;                  // nx*ny*nl: net of the pad whose copper contains the cell
 };
 
 #endif // CORE_ROUTING_GRID_H
