@@ -2,8 +2,9 @@
 
 #include <wx/wx.h>
 #include <wx/scrolwin.h>
-#include "LayerColors.h"
-#include "../core/PcbData.h" // Include the refactored data header
+#include "gui/LayerColors.h"
+#include "core/PcbData.h"
+#include <vector>
 
 // Structure to hold session state when loading/saving
 struct SessionState
@@ -12,11 +13,6 @@ struct SessionState
     double scale = 1.0;
     bool isNightMode = false;
 };
-
-// Define some constants for pad shapes to avoid magic strings in the drawing code.
-#define SHAPE_RECT "rect"
-#define SHAPE_CIRCLE "circle"
-#define SHAPE_OVAL "oval"
 
 // Define a custom event for when the zoom-to-area action is complete.
 wxDECLARE_EVENT(EVT_ZOOM_AREA_COMPLETE, wxCommandEvent);
@@ -39,6 +35,9 @@ public:
     void ZoomToFit();
     void EnterZoomAreaMode();
     LayerColors& GetLayerColors() { return m_layerColors; }
+
+    /** Layer names shown in the layer panel: copper layers, then Edge.Cuts, Via, Hole. */
+    static std::vector<wxString> GetDisplayLayerNames(const PcbData& board);
 
 private:
     void OnPaint(wxPaintEvent& event);

@@ -4,23 +4,26 @@
 #include <memory>
 #include <string>
 
-class PcbData; // Forward declaration
-class KicadPcb; // Forward declaration
+class PcbData;
 
+/**
+ * Converts a .kicad_pcb file into PcbData. Supports the s-expression formats
+ * written by KiCad 4/5 ("module", "(net 5)") and KiCad 6+ ("footprint",
+ * quoted strings, "(stroke (width ..))", three-point arcs).
+ *
+ * Footprint-relative pad and graphic coordinates are converted to absolute
+ * board coordinates here, so nothing downstream needs to know about footprints.
+ */
 class PcbParser {
 public:
-    PcbParser();
-    ~PcbParser();
+    /** @return the board, or nullptr on failure (see GetLastError()). */
+    std::shared_ptr<PcbData> parseFile(const std::string& utf8Path);
+    std::shared_ptr<PcbData> parseString(const std::string& contents);
 
-    /**
-     * @brief Loads and parses a KiCad PCB file.
-     * @param filePath The path to the .kicad_pcb file.
-     * @return A shared pointer to the populated PcbData object, or nullptr on failure.
-     */
-    std::shared_ptr<PcbData> parseFile(const std::string& filePath);
+    const std::string& GetLastError() const { return m_lastError; }
 
 private:
-    std::unique_ptr<KicadPcb> m_kicadPcb;
+    std::string m_lastError;
 };
 
 #endif // PCB_PARSER_H

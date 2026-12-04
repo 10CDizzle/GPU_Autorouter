@@ -26,16 +26,11 @@ set(wxBUILD_SHARED OFF)
 set(wxBUILD_SAMPLES OFF CACHE INTERNAL "wxWidgets Samples")
 set(wxBUILD_TESTS OFF CACHE INTERNAL "wxWidgets Tests")
 
-
-# We need to build the static library version of Catch2 to get the
-# Catch2::Catch2WithMain target that includes the main() function.
-set(CATCH_BUILD_STATIC_LIBRARY ON)
-
-# This builds wxWidgets and its dependencies (including Catch2).
+# This builds wxWidgets (used only by the GUI application).
 add_subdirectory(lib/wxWidgets-3.3.0)
 
-# We must manually include the Catch2 testing framework, which is bundled with
-# wxWidgets, so that its targets are available for our own test executable.
+# Catch2 is header-only and bundled with wxWidgets. It provides the
+# Catch2::Catch2 target; tests/TestMain.cpp supplies main().
 add_subdirectory(lib/wxWidgets-3.3.0/3rdparty/catch)
 
 # Add our KiCad parser library

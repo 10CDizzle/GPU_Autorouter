@@ -1,49 +1,37 @@
 #include "kicad/KicadPcb.h"
 #include "kicad/SexpParser.h"
+#include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <sstream>
 #include <stdexcept>
 
-KicadPcb::KicadPcb()
+bool KicadPcb::loadFromFile(const std::string& utf8Path)
 {
-}
-
-KicadPcb::~KicadPcb()
-{
-}
-
-bool KicadPcb::loadFromFile(const std::string& filename)
-{
-    std::ifstream file(filename);
-    if (!file.is_open())
-    {
-        std::cerr << "Error: Could not open file " << filename << std::endl;
+    m_error.clear();
+    std::ifstream file(std::filesystem::u8path(utf8Path), std::ios::binary);
+    if (!file.is_open()) {
+        m_error = "Could not open file: " + utf8Path;
         return false;
     }
 
-    std::stringstream buffer;
+    std::ostringstream buffer;
     buffer << file.rdbuf();
-    file.close();
-    std::string contents = buffer.str();
-
-    std::cout << "Successfully opened " << filename << ". Parsing..." << std::endl;
-
-    try
-    {
-        m_rootNode = SexpParser::parse(contents);
-    }
-    catch (const std::runtime_error& e)
-    {
-        std::cerr << "Error parsing KiCad PCB file: " << e.what() << std::endl;
+    if (!loadFromString(buffer.str())) {
+        m_error = utf8Path + ": " + m_error;
         return false;
     }
-
-    std::cout << "File successfully parsed." << std::endl;
     return true;
 }
 
-const SexpNode& KicadPcb::getRootNode() const
+bool KicadPcb::loadFromString(const std::string& contents)
 {
-    return m_rootNode;
+    m_error.clear();
+    try {
+        m_rootNode = SexpParser::parse(contents);
+    } catch (const std::runtime_error& e) {
+        m_error = std::string("S-expression parse error: ") + e.what();
+        m_rootNode = SexpNode{};
+        return false;
+    }
+    return true;
 }

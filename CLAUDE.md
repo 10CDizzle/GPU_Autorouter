@@ -1,0 +1,127 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+GPU_Autorouter is a PCB autorouting application built with C++17 and wxWidgets 3.3.0. It parses KiCad PCB files (.kicad_pcb) and is building automated trace routing (A* / negotiated congestion). The project is designed to support GPU acceleration via CUDA (currently optional - builds with or without CUDA toolkit).
+
+## Build System
+
+This project uses CMake (minimum version 3.18) with a modular structure:
+
+### Build Commands
+
+```bash
+# Configure (from repository root)
+cmake -B build -S .
+
+# Build all targets
+cmake --build build
+
+# Run tests
+cd build
+ctest --output-on-failure
+```
+
+### Running Individual Tests
+
+```bash
+# Run the test executable directly with Catch2 filters (MSVC path shown)
+./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "[parser]"      # inline-board parser tests
+./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "[boards]"      # regression tests on tests/pcb_files
+./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "[routing]"     # Route() contract tests
+./build/windows-msvc-debug/tests/Debug/AutorouterTests.exe "~[per-net]"    # skip the slow per-net sections
+```
+
+On Windows, CMake ships with the VS Build Tools (not on PATH):
+`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`.
+The existing build tree is `build/windows-msvc-debug` (preset `windows-msvc-debug`).
+
+### Running the GUI Application
+
+```bash
+./build/windows-msvc-debug/bin/Debug/PCBAutorouterApp.exe            # GUI
+./build/windows-msvc-debug/bin/Debug/PCBAutorouterApp.exe -t --pcb <file.kicad_pcb>   # headless, prints JSON
+```
+
+## Architecture
+
+### Library Structure
+
+1. **KiCadParser** (`src/kicad/`) - reads .kicad_pcb text into an S-expression tree
+   - Classes: `KicadPcb` (file loading, UTF-8 paths), `SexpParser`, `SexpNode` (with `head()`, `find()`, `atomAt()` helpers)
+   - Plain C++17, no wxWidgets
+
+2. **AutorouterCore** (`src/core/`) - board model, KiCad-to-model conversion, routing
+   - `Geometry.h`: `Vec2`, `BBox`, `RotateKicad`, arc tessellation, point/segment helpers
+   - `PcbData`: the canonical board model (`PcbPad`, `PcbTrack`, `PcbVia`, `PcbZone`, `PcbOutlineEdge`, nets, copper layers)
+   - `PcbParser`: converts the S-expression tree to `PcbData` (KiCad 4/5 and 6+ syntax)
+   - `AutorouterCore`: load + `Route(settings, netCodes)`; `RoutingGrid`: A* grid (to be rewritten)
+   - **Plain C++17, no wxWidgets**, so the same data can feed CUDA code. Depends privately on KiCadParser.
+
+3. **PCBAutorouterApp** (`src/gui/`) - wxWidgets GUI, the only target that links wxWidgets
+   - Classes: `MyApp`, `MyFrame`, `PcbCanvas`, `LayerControlPanel`, `AutorouterDialog`
+   - Converts core types at its edge (`wxString::FromUTF8`, `Vec2` -> device points)
+
+### Board Model Conventions
+
+- **Coordinates**: absolute board millimetres, KiCad frame (X right, Y **down**). Footprint-relative
+  pad/graphic coordinates are converted to absolute in `PcbParser`; nothing downstream sees footprints.
+- **Rotation**: degrees, KiCad convention (positive = counter-clockwise on screen); use `RotateKicad`.
+  Pad `rotation` is the absolute orientation as stored in the file.
+- **Copper layers**: indices 0..N-1 top to bottom (0 = F.Cu, then In1.Cu.., N-1 = B.Cu).
+  Multi-layer items use `LayerMask` (bit i = layer i). `*.Cu` and `F&B.Cu` are expanded by the parser.
+- **Nets**: identified by KiCad **net code** (`netCode`); 0 = no net. `GetNets()` is in declaration
+  order and is *not* indexed by code - use `FindNet(code)` / `FindNetCode(name)`.
+  `GetRoutableNetCodes()` returns nets with >= 2 pads.
+- Pads with no copper and no hole (paste/mask-only apertures) are dropped. Pads without a net are kept
+  (they are obstacles). Arc tracks and Edge.Cuts arcs/circles are tessellated into straight segments.
+
+### Include Path Convention
+
+All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `#include "kicad/Sexp.h"`,
+`#include "gui/PcbCanvas.h"` (via `target_include_directories(... PUBLIC <src>)`).
+
+### Routing Implementation Status
+
+- `AutorouterCore::Route()` validates input and reports progress but does not route yet
+  (`success = false`, "Routing is not implemented yet.").
+- Planned: multi-layer grid with clearance-inflated obstacles and vias, A* per net inside a
+  negotiated-congestion (PathFinder) rip-up/reroute loop driven by `routing_passes`, routed tracks
+  written back to `PcbData`; then a CUDA wavefront backend behind the same interface.
+
+## Testing
+
+Catch2 v2 (header-only, bundled at `lib/wxWidgets-3.3.0/3rdparty/catch`). Tests link only the core
+libraries - no wxWidgets - which also guards that the core stays wx-free. `tests/TestMain.cpp` supplies main().
+
+- `SexpParserTests.cpp`, `GeometryTests.cpp`: unit tests
+- `PcbParserTests.cpp`: small inline boards in KiCad 4/5 and 6+ syntax with hand-computed expectations
+- `BoardRegressionTests.cpp`: exact counts/positions for the sample boards, plus a consistency check
+  that free track ends land on same-net pads (catches placement and net-code bugs)
+- `RoutingTests.cpp`: `Route()` contract (plausible results, not exact routes)
+- `TestBoards.h`: board discovery and `LoadBoardCached()` - Catch2 re-runs a test case per leaf
+  SECTION, so always load boards through the cache.
+
+Place `.kicad_pcb` files in `tests/pcb_files/` (any subdirectory) and they are picked up automatically.
+
+## wxWidgets Integration
+
+wxWidgets 3.3.0 is built from source (`lib/wxWidgets-3.3.0/`, not tracked in git) as a static library.
+Link targets: `wx::core`, `wx::base`. Only `src/gui/` may include wx headers.
+
+## CUDA Support
+
+CMake enables the CUDA language if the toolkit is found (CUDA 12.9 is installed on the dev machine).
+No kernels yet. Core headers must stay free of wx and other host-only dependencies so they can be
+included from `.cu` files.
+
+## Code Organization Principles
+
+1. **Library boundaries**: no GUI or wx code in AutorouterCore or KiCadParser
+2. **PcbData is canonical**: extend it rather than adding parallel board representations
+3. **Parser does KiCad semantics**: format quirks (versions, footprint transforms, layer wildcards)
+   are resolved in `PcbParser`, so the router and GUI see clean absolute data
+4. **Include conventions**: always `#include "module/Header.h"` from `src/`
+5. **Units**: millimetres, `Vec2`; parse numbers with the locale-independent helpers in `PcbParser.cpp`

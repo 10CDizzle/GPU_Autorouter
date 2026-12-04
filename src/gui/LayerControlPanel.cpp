@@ -1,4 +1,4 @@
-#include "LayerControlPanel.h"
+#include "gui/LayerControlPanel.h"
 #include <wx/sizer.h>
 #include <wx/statbox.h>
 

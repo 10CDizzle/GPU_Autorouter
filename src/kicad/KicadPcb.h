@@ -1,33 +1,30 @@
 #ifndef KICAD_PCB_H
 #define KICAD_PCB_H
 
-#include <string>
 #include "kicad/Sexp.h"
+#include <string>
 
-// Forward declarations for KiCad data structures can go here later.
-
+// Reads a .kicad_pcb file into an S-expression tree. Interpreting the tree
+// (footprints, pads, tracks...) is done by PcbParser in the core library.
 class KicadPcb
 {
 public:
-    KicadPcb();
-    ~KicadPcb();
-
     /**
-     * @brief Loads a KiCad PCB file and parses its contents.
-     * @param filename The path to the .kicad_pcb file.
-     * @return true if loading and parsing was successful, false otherwise.
+     * @brief Loads and parses a KiCad PCB file.
+     * @param utf8Path Path encoded as UTF-8 (works with non-ASCII paths on Windows).
+     * @return true on success; on failure getError() describes the problem.
      */
-    bool loadFromFile(const std::string& filename);
+    bool loadFromFile(const std::string& utf8Path);
 
-    const SexpNode& getRootNode() const;
+    /** @brief Parses board contents already held in memory. */
+    bool loadFromString(const std::string& contents);
+
+    const SexpNode& getRootNode() const { return m_rootNode; }
+    const std::string& getError() const { return m_error; }
 
 private:
     SexpNode m_rootNode;
-
-    // We will add member variables to store PCB data here as we parse it.
-    // For example:
-    // double m_version;
-    // std::string m_generator;
+    std::string m_error;
 };
 
 #endif // KICAD_PCB_H

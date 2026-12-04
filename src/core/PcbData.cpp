@@ -1,103 +1,222 @@
-#include "PcbData.h"
+#include "core/PcbData.h"
 #include <algorithm>
-#include <set>
+#include <utility>
+
+// --- PcbVia ---------------------------------------------------------------
+
+LayerMask PcbVia::Layers() const
+{
+    LayerMask mask = 0;
+    for (int l = startLayer; l <= endLayer && l < kMaxCopperLayers; ++l) {
+        mask |= LayerBit(l);
+    }
+    return mask;
+}
+
+// --- PcbPad ---------------------------------------------------------------
+
+double PcbPad::CornerRadius() const
+{
+    const double minSide = std::min(size.x, size.y);
+    switch (shape) {
+        case PadShape::Circle:
+            return size.x * 0.5; // KiCad sizes circles by size.x alone
+        case PadShape::Oval:
+            return minSide * 0.5;
+        case PadShape::RoundRect:
+            return std::clamp(roundRectRatio, 0.0, 0.5) * minSide;
+        default:
+            return 0.0;
+    }
+}
+
+std::vector<Vec2> PcbPad::GetPolygon(double inflate) const
+{
+    // Circles use size.x for both axes (KiCad ignores size.y for them).
+    const Vec2 sz = (shape == PadShape::Circle) ? Vec2{size.x, size.x} : size;
+    const double r = CornerRadius() + inflate;
+    // Half extents of the inner rectangle whose corners carry the rounding.
+    const double ix = std::max(0.0, sz.x * 0.5 - CornerRadius());
+    const double iy = std::max(0.0, sz.y * 0.5 - CornerRadius());
+
+    std::vector<Vec2> local;
+    if (r <= 0.0) {
+        local = {{-ix, -iy}, {ix, -iy}, {ix, iy}, {-ix, iy}};
+    } else {
+        // Quarter circles around each inner corner, walking around the pad.
+        const Vec2 corners[4] = {{ix, iy}, {-ix, iy}, {-ix, -iy}, {ix, -iy}};
+        const int stepsPerQuarter = std::max(1, static_cast<int>(std::ceil(90.0 / kArcStepDegrees)));
+        for (int c = 0; c < 4; ++c) {
+            for (int s = 0; s <= stepsPerQuarter; ++s) {
+                const double a = DegToRad(90.0 * c + 90.0 * s / stepsPerQuarter);
+                local.push_back(corners[c] + Vec2{r * std::cos(a), r * std::sin(a)});
+            }
+        }
+    }
+
+    std::vector<Vec2> poly;
+    poly.reserve(local.size());
+    for (const Vec2& p : local) {
+        poly.push_back(pos + RotateKicad(p, rotation));
+    }
+    return poly;
+}
+
+bool PcbPad::Contains(Vec2 p, double inflate) const
+{
+    const Vec2 sz = (shape == PadShape::Circle) ? Vec2{size.x, size.x} : size;
+    const double radius = CornerRadius();
+    // Bring p into the pad's local, unrotated frame.
+    const Vec2 local = RotateKicad(p - pos, -rotation);
+    const double ix = std::max(0.0, sz.x * 0.5 - radius);
+    const double iy = std::max(0.0, sz.y * 0.5 - radius);
+    // Distance outside the inner rectangle, compared to the rounding radius.
+    const double dx = std::max(0.0, std::abs(local.x) - ix);
+    const double dy = std::max(0.0, std::abs(local.y) - iy);
+    if (radius + inflate <= 0.0) {
+        return dx <= 0.0 && dy <= 0.0;
+    }
+    return std::hypot(dx, dy) <= radius + inflate;
+}
+
+BBox PcbPad::GetBoundingBox() const
+{
+    BBox box;
+    for (const Vec2& p : GetPolygon()) {
+        box.Expand(p);
+    }
+    return box;
+}
+
+// --- PcbData --------------------------------------------------------------
+
+PcbData::PcbData()
+{
+    Clear();
+}
 
 void PcbData::Clear()
 {
-    m_lines.clear();
-    m_pads.clear();
-    m_vias.clear();
-    m_zones.clear();
+    m_copperLayers = {"F.Cu", "B.Cu"};
     m_nets.clear();
-    m_boundingBox = wxRect2DDouble();
+    m_netIndexByCode.clear();
+    m_tracks.clear();
+    m_vias.clear();
+    m_pads.clear();
+    m_zones.clear();
+    m_outline.clear();
+    m_outlineBox = BBox{};
+    m_itemBox = BBox{};
 }
 
-void PcbData::AddLine(const PcbLine& line)
+void PcbData::SetCopperLayers(std::vector<std::string> names)
 {
-    m_lines.push_back(line);
-    m_boundingBox.Union(line.start);
-    m_boundingBox.Union(line.end);
+    if (names.size() > static_cast<size_t>(kMaxCopperLayers)) {
+        names.resize(kMaxCopperLayers);
+    }
+    m_copperLayers = std::move(names);
 }
 
-void PcbData::AddPad(const PcbPad& pad)
+int PcbData::FindCopperLayer(const std::string& name) const
 {
-    m_pads.push_back(pad);
+    auto it = std::find(m_copperLayers.begin(), m_copperLayers.end(), name);
+    return it == m_copperLayers.end() ? -1 : static_cast<int>(it - m_copperLayers.begin());
+}
 
-    // Update bounding box based on pad's geometry.
-    // wxRect2DDouble::Union handles being called on an uninitialized (default)
-    // rectangle correctly.
-    wxRect2DDouble padRect(pad.pos.m_x - pad.size.m_x / 2.0,
-                           pad.pos.m_y - pad.size.m_y / 2.0,
-                           pad.size.m_x,
-                           pad.size.m_y);
-    m_boundingBox.Union(padRect);
+LayerMask PcbData::GetAllCopperLayers() const
+{
+    const int n = GetCopperLayerCount();
+    return n >= 32 ? ~LayerMask(0) : (LayerBit(n) - 1);
+}
+
+void PcbData::AddNet(int code, const std::string& name)
+{
+    auto it = m_netIndexByCode.find(code);
+    if (it != m_netIndexByCode.end()) {
+        m_nets[it->second].name = name;
+        return;
+    }
+    m_netIndexByCode[code] = m_nets.size();
+    m_nets.push_back({code, name});
+}
+
+const PcbNet* PcbData::FindNet(int code) const
+{
+    auto it = m_netIndexByCode.find(code);
+    return it == m_netIndexByCode.end() ? nullptr : &m_nets[it->second];
+}
+
+int PcbData::FindNetCode(const std::string& name) const
+{
+    for (const auto& net : m_nets) {
+        if (net.name == name) {
+            return net.code;
+        }
+    }
+    return -1;
+}
+
+std::string PcbData::GetNetName(int code) const
+{
+    const PcbNet* net = FindNet(code);
+    return net ? net->name : std::string();
+}
+
+std::vector<int> PcbData::GetRoutableNetCodes() const
+{
+    std::unordered_map<int, int> padCount;
+    for (const auto& pad : m_pads) {
+        if (pad.netCode != kNoNet) {
+            ++padCount[pad.netCode];
+        }
+    }
+    std::vector<int> codes;
+    for (const auto& net : m_nets) {
+        auto it = padCount.find(net.code);
+        if (net.code != kNoNet && it != padCount.end() && it->second >= 2) {
+            codes.push_back(net.code);
+        }
+    }
+    return codes;
+}
+
+void PcbData::AddTrack(const PcbTrack& track)
+{
+    m_tracks.push_back(track);
+    m_itemBox.Expand(track.start, track.width * 0.5);
+    m_itemBox.Expand(track.end, track.width * 0.5);
 }
 
 void PcbData::AddVia(const PcbVia& via)
 {
     m_vias.push_back(via);
-    m_boundingBox.Union(wxRect2DDouble(via.pos.m_x - via.size / 2.0,
-                                       via.pos.m_y - via.size / 2.0,
-                                       via.size, via.size));
+    m_itemBox.Expand(via.pos, via.diameter * 0.5);
+}
+
+void PcbData::AddPad(const PcbPad& pad)
+{
+    m_pads.push_back(pad);
+    m_itemBox.Expand(pad.GetBoundingBox());
 }
 
 void PcbData::AddZone(const PcbZone& zone)
 {
     m_zones.push_back(zone);
-    // Update bounding box from polygon points
-    for (const auto& pt : zone.polygon) {
-        m_boundingBox.Union(pt);
+    for (const Vec2& p : zone.outline) {
+        m_itemBox.Expand(p);
     }
 }
 
-std::vector<wxString> PcbData::GetUniqueLayerNames() const
+void PcbData::AddOutlineEdge(const PcbOutlineEdge& edge)
 {
-    std::set<wxString> layerSet;
-
-    for (const auto& line : m_lines) {
-        layerSet.insert(line.layer);
-    }
-    for (const auto& pad : m_pads) {
-        // Special handling for non-copper layers
-        if (pad.shape == "np_thru_hole") {
-            layerSet.insert("Hole");
-        } else {
-            layerSet.insert(pad.layer);
-        }
-    }
-    for (const auto& via : m_vias) {
-        // Vias are drawn as a single type for now
-        layerSet.insert("Via");
-    }
-    for (const auto& zone : m_zones) {
-        layerSet.insert(zone.layer);
-    }
-
-    std::vector<wxString> uniqueLayers(layerSet.begin(), layerSet.end());
-    std::sort(uniqueLayers.begin(), uniqueLayers.end());
-    return uniqueLayers;
+    m_outline.push_back(edge);
+    m_outlineBox.Expand(edge.start);
+    m_outlineBox.Expand(edge.end);
 }
 
-wxRect2DDouble PcbData::GetBoundingBox() const
+BBox PcbData::GetBoundingBox() const
 {
-    return m_boundingBox;
-}
-
-void PcbData::AddNet(const wxString& netName)
-{
-    // Avoid adding duplicates or empty nets
-    if (!netName.IsEmpty() && std::find(m_nets.begin(), m_nets.end(), netName) == m_nets.end())
-    {
-        m_nets.push_back(netName);
-    }
-}
-
-int PcbData::GetNetIdByName(const wxString& netName) const
-{
-    auto it = std::find(m_nets.begin(), m_nets.end(), netName);
-    if (it != m_nets.end())
-    {
-        return std::distance(m_nets.begin(), it);
-    }
-    return -1; // Not found
+    BBox box = m_itemBox;
+    box.Expand(m_outlineBox);
+    return box;
 }

@@ -1,73 +1,163 @@
 #ifndef PCB_DATA_H
 #define PCB_DATA_H
 
+// The canonical in-memory board model used by the router, the tests and the GUI.
+// Plain C++ only: no wxWidgets types, so it can be shared with CUDA code.
+//
+// Conventions:
+//  * Coordinates are absolute board millimetres (KiCad frame, Y down).
+//  * Copper layers are indexed 0..N-1 from the top: 0 = F.Cu, then In1.Cu..,
+//    and N-1 = B.Cu. Multi-layer items use a LayerMask (bit i = layer i).
+//  * Nets are identified by their KiCad net code. Code 0 means "no net".
+
+#include "core/Geometry.h"
+#include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <vector>
-#include <wx/gdicmn.h>
-#include <wx/string.h>
-#include <wx/geometry.h>
 
+using LayerMask = uint32_t;
+constexpr int kMaxCopperLayers = 32; // KiCad's own limit
+constexpr int kNoNet = 0;
 
-struct PcbLine {
-    wxPoint2DDouble start;
-    wxPoint2DDouble end;
-    double width;
-    wxString layer;
-    int netId = -1;
+inline LayerMask LayerBit(int layer) { return LayerMask(1) << layer; }
+inline bool IsOnLayer(LayerMask mask, int layer) { return (mask & LayerBit(layer)) != 0; }
+
+struct PcbNet {
+    int code = kNoNet;
+    std::string name;
+};
+
+/** A straight copper track segment. KiCad arc tracks are split into these. */
+struct PcbTrack {
+    Vec2 start;
+    Vec2 end;
+    double width = 0.0;
+    int layer = 0;
+    int netCode = kNoNet;
 };
 
 struct PcbVia {
-    wxPoint2DDouble pos;
-    double size;
-    double drill;
-    wxString fromLayer;
-    wxString toLayer;
-    int netId = -1;
+    Vec2 pos;
+    double diameter = 0.0;
+    double drill = 0.0;
+    int startLayer = 0; // inclusive, startLayer <= endLayer
+    int endLayer = 0;
+    int netCode = kNoNet;
+
+    LayerMask Layers() const;
+};
+
+enum class PadType { Smd, ThroughHole, NpThroughHole, Connect };
+enum class PadShape { Circle, Rect, Oval, RoundRect, Trapezoid, Custom };
+
+struct PcbPad {
+    std::string footprintRef; // e.g. "U3"
+    std::string number;       // e.g. "1", "A7"
+    PadType type = PadType::Smd;
+    PadShape shape = PadShape::Rect;
+    Vec2 pos;                 // absolute centre
+    Vec2 size;                // width/height before rotation
+    double rotation = 0.0;    // absolute orientation, degrees, KiCad convention
+    double roundRectRatio = 0.25;
+    Vec2 drill;               // hole size (x = y for round holes); zero if none
+    LayerMask layers = 0;     // copper layers the pad exists on
+    int netCode = kNoNet;
+
+    bool HasHole() const { return drill.x > 0.0 || drill.y > 0.0; }
+
+    /**
+     * The pad outline as a polygon, grown outward by `inflate` mm. Every shape
+     * is modelled as a rounded rectangle (circle, oval and rect are special
+     * cases); trapezoid and custom pads use their bounding rectangle.
+     */
+    std::vector<Vec2> GetPolygon(double inflate = 0.0) const;
+
+    /** True if p lies on the pad, grown by `inflate` mm. */
+    bool Contains(Vec2 p, double inflate = 0.0) const;
+
+    /** Bounding box of the (rotated) pad. */
+    BBox GetBoundingBox() const;
+
+private:
+    double CornerRadius() const;
 };
 
 struct PcbZone {
-    int netId = -1;
-    wxString layer;
-    std::vector<wxPoint2DDouble> polygon;
+    int netCode = kNoNet;
+    LayerMask layers = 0;
+    std::vector<Vec2> outline; // the zone boundary as drawn, not the fill
+    bool isKeepout = false;
+    bool keepoutTracks = false;
+    bool keepoutVias = false;
 };
 
-struct PcbPad {
-    wxPoint2DDouble pos;
-    wxPoint2DDouble size;
-    wxString shape; // e.g., "rect", "circle", "oval"
-    double rotation = 0.0;
-    wxString layer;
-    int netId = -1;
+/** One straight piece of the board outline (Edge.Cuts), arcs tessellated. */
+struct PcbOutlineEdge {
+    Vec2 start;
+    Vec2 end;
+    double width = 0.0;
 };
 
 class PcbData {
 public:
-    PcbData() = default;
+    PcbData();
 
     void Clear();
-    void AddLine(const PcbLine& line);
-    void AddPad(const PcbPad& pad);
+
+    // --- Copper layers ---------------------------------------------------
+    /** Copper layer names ordered top to bottom (F.Cu ... B.Cu). */
+    void SetCopperLayers(std::vector<std::string> names);
+    const std::vector<std::string>& GetCopperLayerNames() const { return m_copperLayers; }
+    int GetCopperLayerCount() const { return static_cast<int>(m_copperLayers.size()); }
+    /** Index of a copper layer by name, or -1. */
+    int FindCopperLayer(const std::string& name) const;
+    LayerMask GetAllCopperLayers() const;
+
+    // --- Nets -------------------------------------------------------------
+    /** Declares a net. Re-declaring a code replaces its name. */
+    void AddNet(int code, const std::string& name);
+    /** Nets in declaration order, including the no-net entry (code 0) if declared. */
+    const std::vector<PcbNet>& GetNets() const { return m_nets; }
+    const PcbNet* FindNet(int code) const;
+    /** Net code for a name, or -1 if unknown. */
+    int FindNetCode(const std::string& name) const;
+    /** Net name for a code, or an empty string. */
+    std::string GetNetName(int code) const;
+    /** Codes of nets that have at least two pads, i.e. something to connect. */
+    std::vector<int> GetRoutableNetCodes() const;
+
+    // --- Items ------------------------------------------------------------
+    void AddTrack(const PcbTrack& track);
     void AddVia(const PcbVia& via);
+    void AddPad(const PcbPad& pad);
     void AddZone(const PcbZone& zone);
-    void AddNet(const wxString& netName);
+    void AddOutlineEdge(const PcbOutlineEdge& edge);
 
-    // Accessors
-    const std::vector<PcbLine>& GetLines() const { return m_lines; }
-    const std::vector<PcbPad>& GetPads() const { return m_pads; }
+    const std::vector<PcbTrack>& GetTracks() const { return m_tracks; }
     const std::vector<PcbVia>& GetVias() const { return m_vias; }
+    const std::vector<PcbPad>& GetPads() const { return m_pads; }
     const std::vector<PcbZone>& GetZones() const { return m_zones; }
-    const std::vector<wxString>& GetNets() const { return m_nets; }
-    std::vector<wxString> GetUniqueLayerNames() const;
-    wxRect2DDouble GetBoundingBox() const;
+    const std::vector<PcbOutlineEdge>& GetOutline() const { return m_outline; }
 
-    int GetNetIdByName(const wxString& netName) const;
+    /** Bounds of the board outline (invalid if the board has no outline). */
+    const BBox& GetOutlineBoundingBox() const { return m_outlineBox; }
+    /** Bounds of everything: outline, pads, tracks, vias and zones. */
+    BBox GetBoundingBox() const;
 
 private:
-    std::vector<PcbLine> m_lines;
-    std::vector<PcbPad> m_pads;
+    std::vector<std::string> m_copperLayers;
+    std::vector<PcbNet> m_nets;
+    std::unordered_map<int, size_t> m_netIndexByCode;
+
+    std::vector<PcbTrack> m_tracks;
     std::vector<PcbVia> m_vias;
+    std::vector<PcbPad> m_pads;
     std::vector<PcbZone> m_zones;
-    std::vector<wxString> m_nets;
-    wxRect2DDouble m_boundingBox;
+    std::vector<PcbOutlineEdge> m_outline;
+
+    BBox m_outlineBox;
+    BBox m_itemBox;
 };
 
 #endif // PCB_DATA_H

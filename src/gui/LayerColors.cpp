@@ -1,4 +1,4 @@
-#include "LayerColors.h"
+#include "gui/LayerColors.h"
 #include <wx/wx.h>
 
 LayerColors::LayerColors() {
@@ -8,6 +8,8 @@ LayerColors::LayerColors() {
     m_layerInfo["B.Cu"]       = {{wxColour(0, 0, 200),     wxColour(40, 40, 180)}, true};
     m_layerInfo["In1.Cu"]     = {{wxColour(200, 128, 0),   wxColour(180, 110, 40)}, true};
     m_layerInfo["In2.Cu"]     = {{wxColour(0, 128, 0),     wxColour(40, 110, 40)}, true};
+    m_layerInfo["In3.Cu"]     = {{wxColour(128, 0, 160),   wxColour(150, 60, 180)}, true};
+    m_layerInfo["In4.Cu"]     = {{wxColour(0, 140, 140),   wxColour(40, 150, 150)}, true};
     m_layerInfo["Edge.Cuts"]  = {{wxColour(255, 255, 0),   wxColour(220, 220, 80)}, true};
     m_layerInfo["Via"]        = {{wxColour(128, 128, 128), wxColour(150, 150, 150)}, true};
     m_layerInfo["Hole"]       = {{wxColour(100, 100, 100), wxColour(190, 190, 190)}, true};

@@ -1,4 +1,5 @@
-#include "RoutingGrid.h"
+#include "core/RoutingGrid.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -23,8 +24,8 @@ void RoutingGrid::AddPadObstacle(const PcbPad& pad, bool isStartOrEnd)
 {
     // Convert pad dimensions to grid coordinates
     GridPoint center = WorldToGrid(pad.pos);
-    int half_width = static_cast<int>(ceil((pad.size.m_x / 2.0) / m_resolution));
-    int half_height = static_cast<int>(ceil((pad.size.m_y / 2.0) / m_resolution));
+    int half_width = static_cast<int>(ceil((pad.size.x / 2.0) / m_resolution));
+    int half_height = static_cast<int>(ceil((pad.size.y / 2.0) / m_resolution));
 
     for (int y = center.y - half_height; y <= center.y + half_height; ++y) {
         for (int x = center.x - half_width; x <= center.x + half_width; ++x) {
@@ -42,10 +43,10 @@ void RoutingGrid::AddPadObstacle(const PcbPad& pad, bool isStartOrEnd)
     }
 }
 
-GridPoint RoutingGrid::WorldToGrid(const wxPoint2DDouble& worldPos) const
+GridPoint RoutingGrid::WorldToGrid(const Vec2& worldPos) const
 {
-    return { static_cast<int>(round(worldPos.m_x / m_resolution)),
-             static_cast<int>(round(worldPos.m_y / m_resolution)) };
+    return { static_cast<int>(round(worldPos.x / m_resolution)),
+             static_cast<int>(round(worldPos.y / m_resolution)) };
 }
 
 std::vector<GridPoint> RoutingGrid::FindPath(GridPoint start, GridPoint end)

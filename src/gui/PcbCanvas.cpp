@@ -1,8 +1,20 @@
-#include "PcbCanvas.h"
+#include "gui/PcbCanvas.h"
 #include <wx/dcbuffer.h> // For wxBufferedPaintDC
 #include <wx/textfile.h> // For wxTextFile
 #include <wx/settings.h> // For wxSystemSettings
-#include "../core/AutorouterCore.h"
+#include <algorithm>
+
+std::vector<wxString> PcbCanvas::GetDisplayLayerNames(const PcbData& board)
+{
+    std::vector<wxString> names;
+    for (const auto& name : board.GetCopperLayerNames()) {
+        names.push_back(wxString::FromUTF8(name));
+    }
+    names.push_back("Edge.Cuts");
+    names.push_back("Via");
+    names.push_back("Hole");
+    return names;
+}
 
 // Define the custom event type
 wxDEFINE_EVENT(EVT_ZOOM_AREA_COMPLETE, wxCommandEvent);
@@ -197,8 +209,20 @@ void PcbCanvas::OnDraw(wxDC& dc)
     dc.SetUserScale(m_scale, m_scale);
 
     const double pcb_scale = 10.0; // Scale factor: 10 pixels per mm
+    auto toDev = [pcb_scale](Vec2 p) {
+        return wxPoint(wxRound(p.x * pcb_scale), wxRound(p.y * pcb_scale));
+    };
+    auto drawPolygon = [&](const std::vector<Vec2>& poly) {
+        if (poly.size() < 3) return;
+        std::vector<wxPoint> points;
+        points.reserve(poly.size());
+        for (const Vec2& p : poly) points.push_back(toDev(p));
+        dc.DrawPolygon(static_cast<int>(points.size()), points.data());
+    };
 
-    if (!m_pcbDataPtr || (m_pcbDataPtr->GetLines().empty() && m_pcbDataPtr->GetPads().empty() && m_pcbDataPtr->GetVias().empty()))
+    const PcbData* board = m_pcbDataPtr;
+    if (!board || (board->GetTracks().empty() && board->GetPads().empty() &&
+                   board->GetVias().empty() && board->GetOutline().empty()))
     {
         // Draw placeholder text if no file is loaded
         dc.SetFont(*wxNORMAL_FONT);
@@ -210,82 +234,65 @@ void PcbCanvas::OnDraw(wxDC& dc)
         wxBrush oldBrush = dc.GetBrush();
         wxPen oldPen = dc.GetPen();
 
-        // --- 1. Draw Zones (Copper Pours) ---
-        dc.SetPen(*wxTRANSPARENT_PEN); // No outline for zones
-        for (const auto& zone : m_pcbDataPtr->GetZones()) {
-            if (!m_layerColors.IsVisible(zone.layer)) continue;
-            wxColour zoneColour = m_layerColors.GetColour(zone.layer, m_isNightMode);
-            // Make it semi-transparent for a "pour" look
-            wxColour pourColour(zoneColour.Red(), zoneColour.Green(), zoneColour.Blue(), 80);
-            dc.SetBrush(wxBrush(pourColour, wxBRUSHSTYLE_SOLID));
-
-            std::vector<wxPoint> points;
-            points.reserve(zone.polygon.size());
-            for (const auto& pt : zone.polygon) {
-                points.emplace_back(pt.m_x * pcb_scale, pt.m_y * pcb_scale);
-            }
-            if (!points.empty()) {
-                dc.DrawPolygon(points.size(), points.data());
-            }
-        }
-
-        // --- 2. Draw Traces (Copper Segments) ---
-        for (const auto& line : m_pcbDataPtr->GetLines())
+        // --- 1. Copper, drawn from the bottom layer up so F.Cu ends on top ---
+        const auto& layerNames = board->GetCopperLayerNames();
+        for (int layer = board->GetCopperLayerCount() - 1; layer >= 0; --layer)
         {
-            // Skip board outline for now, we'll draw it last
-            if (!m_layerColors.IsVisible(line.layer) || line.layer == "Edge.Cuts") continue;
-            dc.SetPen(wxPen(m_layerColors.GetColour(line.layer, m_isNightMode), line.width * pcb_scale, wxPENSTYLE_SOLID));
-            dc.DrawLine(line.start.m_x * pcb_scale, line.start.m_y * pcb_scale, line.end.m_x * pcb_scale, line.end.m_y * pcb_scale);
-        }
+            const wxString layerName = wxString::FromUTF8(layerNames[layer]);
+            if (!m_layerColors.IsVisible(layerName)) continue;
+            const wxColour colour = m_layerColors.GetColour(layerName, m_isNightMode);
 
-        // --- 3. Draw Pads ---
-        dc.SetPen(*wxTRANSPARENT_PEN); // No outline for pads
-        for (const auto& pad : m_pcbDataPtr->GetPads())
-        {
-            // Handle non-plated through-holes
-            if (pad.shape == "np_thru_hole") {
-                 if (!m_layerColors.IsVisible("Hole")) continue;
-                 double drill_size = pad.size.m_x; // For npth, size is the drill size
-                 dc.SetBrush(*wxBLACK_BRUSH);
-                 dc.SetPen(wxPen(m_layerColors.GetColour("Hole", m_isNightMode), 1));
-                 dc.DrawCircle(pad.pos.m_x * pcb_scale, pad.pos.m_y * pcb_scale, (drill_size / 2.0) * pcb_scale);
-                 continue;
+            // Zone outlines (pour areas), lightened so tracks stay readable.
+            dc.SetPen(wxPen(colour, 1, wxPENSTYLE_SHORT_DASH));
+            dc.SetBrush(*wxTRANSPARENT_BRUSH);
+            for (const auto& zone : board->GetZones()) {
+                if (IsOnLayer(zone.layers, layer)) drawPolygon(zone.outline);
             }
 
-            dc.SetBrush(wxBrush(m_layerColors.GetColour(pad.layer, m_isNightMode)));
-            if (!m_layerColors.IsVisible(pad.layer)) continue;
-
-            // KiCad 'at' is center, wxWidgets drawing is top-left. Convert and scale.
-            double x = (pad.pos.m_x - pad.size.m_x / 2.0) * pcb_scale;
-            double y = (pad.pos.m_y - pad.size.m_y / 2.0) * pcb_scale;
-            double w = pad.size.m_x * pcb_scale;
-            double h = pad.size.m_y * pcb_scale;
-
-            if (pad.shape == "rect")
-            {
-                dc.DrawRectangle(wxPoint(x, y), wxSize(w, h));
+            for (const auto& track : board->GetTracks()) {
+                if (track.layer != layer) continue;
+                wxPen pen(colour, std::max(1, wxRound(track.width * pcb_scale)), wxPENSTYLE_SOLID);
+                pen.SetCap(wxCAP_ROUND);
+                dc.SetPen(pen);
+                dc.DrawLine(toDev(track.start), toDev(track.end));
             }
-            else if (pad.shape == "circle" || pad.shape == "oval")
-            {
-                dc.DrawEllipse(wxPoint(x, y), wxSize(w, h));
+
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(wxBrush(colour));
+            for (const auto& pad : board->GetPads()) {
+                if (pad.type == PadType::NpThroughHole || !IsOnLayer(pad.layers, layer)) continue;
+                drawPolygon(pad.GetPolygon());
             }
         }
 
-        // --- 4. Draw Vias (on top of pads/traces) ---
-        dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.SetBrush(wxBrush(m_layerColors.GetColour("Via", m_isNightMode)));
+        // --- 2. Vias ---
         if (m_layerColors.IsVisible("Via")) {
-            for (const auto& via : m_pcbDataPtr->GetVias()) {
-                dc.DrawCircle(via.pos.m_x * pcb_scale, via.pos.m_y * pcb_scale, (via.size / 2.0) * pcb_scale);
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(wxBrush(m_layerColors.GetColour("Via", m_isNightMode)));
+            for (const auto& via : board->GetVias()) {
+                dc.DrawCircle(toDev(via.pos), wxRound(via.diameter * 0.5 * pcb_scale));
             }
         }
 
-        // --- 5. Draw the PCB outline (last, so it's on top of everything) ---
-        dc.SetPen(wxPen(m_layerColors.GetColour("Edge.Cuts", m_isNightMode), 2 / m_scale)); // Bright yellow for outline, scale pen width
-        for (const auto& line : m_pcbDataPtr->GetLines())
-        {
-            if (line.layer == "Edge.Cuts" && m_layerColors.IsVisible("Edge.Cuts")) {
-                dc.DrawLine(line.start.m_x * pcb_scale, line.start.m_y * pcb_scale, line.end.m_x * pcb_scale, line.end.m_y * pcb_scale);
+        // --- 3. Drill holes (pads and vias) ---
+        if (m_layerColors.IsVisible("Hole")) {
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(wxBrush(m_layerColors.GetColour("Hole", m_isNightMode)));
+            for (const auto& pad : board->GetPads()) {
+                if (pad.HasHole()) {
+                    dc.DrawCircle(toDev(pad.pos), wxRound(std::min(pad.drill.x, pad.drill.y) * 0.5 * pcb_scale));
+                }
+            }
+            for (const auto& via : board->GetVias()) {
+                dc.DrawCircle(toDev(via.pos), wxRound(via.drill * 0.5 * pcb_scale));
+            }
+        }
+
+        // --- 4. Board outline (last, so it's on top of everything) ---
+        if (m_layerColors.IsVisible("Edge.Cuts")) {
+            dc.SetPen(wxPen(m_layerColors.GetColour("Edge.Cuts", m_isNightMode), std::max(1, wxRound(2 / m_scale))));
+            for (const auto& edge : board->GetOutline()) {
+                dc.DrawLine(toDev(edge.start), toDev(edge.end));
             }
         }
         dc.SetBrush(oldBrush);
@@ -318,26 +325,26 @@ void PcbCanvas::SetPcbData(const PcbData* data)
 
 void PcbCanvas::ZoomToFit()
 {
-    if (!m_pcbDataPtr || m_pcbDataPtr->GetBoundingBox().IsEmpty()) return;
+    if (!m_pcbDataPtr || !m_pcbDataPtr->GetBoundingBox().IsValid()) return;
 
-    wxRect2DDouble bbox = m_pcbDataPtr->GetBoundingBox();
+    BBox bbox = m_pcbDataPtr->GetBoundingBox();
     wxSize clientSize = GetClientSize();
 
     // Add some padding
-    bbox.Inset(-bbox.m_width * 0.05, -bbox.m_height * 0.05);
+    bbox.Inflate(std::max(bbox.Width(), bbox.Height()) * 0.05);
 
-    if (bbox.m_width <= 0 || bbox.m_height <= 0 || clientSize.x <= 0 || clientSize.y <= 0) return;
+    if (bbox.Width() <= 0 || bbox.Height() <= 0 || clientSize.x <= 0 || clientSize.y <= 0) return;
 
     const double pcb_to_pixels = 10.0;
-    double scaleX = clientSize.x / (bbox.m_width * pcb_to_pixels);
-    double scaleY = clientSize.y / (bbox.m_height * pcb_to_pixels);
+    double scaleX = clientSize.x / (bbox.Width() * pcb_to_pixels);
+    double scaleY = clientSize.y / (bbox.Height() * pcb_to_pixels);
 
     m_scale = std::min(scaleX, scaleY);
 
     // Center the view on the bounding box
-    wxPoint2DDouble bboxCenter(bbox.m_x + bbox.m_width / 2.0, bbox.m_y + bbox.m_height / 2.0);
-    wxPoint scrollTarget = wxPoint(bboxCenter.m_x * pcb_to_pixels * m_scale - clientSize.x / 2,
-                                   bboxCenter.m_y * pcb_to_pixels * m_scale - clientSize.y / 2);
+    const Vec2 bboxCenter = bbox.Center();
+    wxPoint scrollTarget = wxPoint(bboxCenter.x * pcb_to_pixels * m_scale - clientSize.x / 2,
+                                   bboxCenter.y * pcb_to_pixels * m_scale - clientSize.y / 2);
     Scroll(scrollTarget);
     Refresh();
 }
@@ -347,10 +354,10 @@ void PcbCanvas::UpdateVirtualSize()
     if (!m_pcbDataPtr) return;
 
     const double pcb_scale = 10.0; // Scale factor: 10 pixels per mm
-    wxRect2DDouble bbox = m_pcbDataPtr->GetBoundingBox();
-    bbox.m_x -= 10.0; bbox.m_y -= 10.0;
-    bbox.m_width += 20.0; bbox.m_height += 20.0;
-    SetVirtualSize(bbox.GetRight() * pcb_scale, bbox.GetBottom() * pcb_scale);
+    BBox bbox = m_pcbDataPtr->GetBoundingBox();
+    if (!bbox.IsValid()) return;
+    bbox.Inflate(10.0);
+    SetVirtualSize(wxRound(bbox.maxX * pcb_scale), wxRound(bbox.maxY * pcb_scale));
 }
 
 void PcbCanvas::OnMouseDown(wxMouseEvent& event)

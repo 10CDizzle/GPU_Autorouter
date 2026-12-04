@@ -1,11 +1,11 @@
 add_library(KiCadParser
-    KicadPcb.cpp
+    Sexp.cpp
     SexpParser.cpp
+    KicadPcb.cpp
 )
 
-# Add the parent directory (src) to the include path so that
-# headers can be found via "kicad/Sexp.h" and other code
-# can find our headers via "kicad/KicadPcb.h".
+# Add the parent directory (src) to the include path so that headers are
+# found as "kicad/Sexp.h", "kicad/KicadPcb.h", etc.
 target_include_directories(KiCadParser
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..
 )

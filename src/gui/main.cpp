@@ -7,11 +7,13 @@
 #include <wx/cmdline.h>
 #include <wx/artprov.h>
 
-#include "LayerControlPanel.h"
-#include "PcbCanvas.h" // Includes PcbData.h transitively
-#include "AutorouterDialog.h"
-#include "../core/AutorouterCore.h"
+#include "gui/LayerControlPanel.h"
+#include "gui/PcbCanvas.h"
+#include "gui/AutorouterDialog.h"
+#include "core/AutorouterCore.h"
+#include "core/PcbData.h"
 #include <memory>
+#include <vector>
 
 enum
 {
@@ -31,7 +33,7 @@ public:
     virtual bool OnInit();
 
 private:
-    bool RunHeadlessTest();
+    bool RunHeadlessTest(const wxString& pcbFile);
 };
 
 // Define a new frame type, derived from wxFrame
@@ -79,22 +81,23 @@ wxIMPLEMENT_APP(MyApp);
 // 'Main program' equivalent: the program execution "starts" here
 bool MyApp::OnInit()
 {
-    // Add command line parsing for test mode
+    // Command line: -t/--test-mode -p/--pcb <file> routes a board headlessly
+    // and prints JSON results. Parsed once here; a bad command line in GUI
+    // mode is ignored.
     wxCmdLineParser parser(argc, argv);
     parser.AddSwitch("t", "test-mode", "Run in command-line test mode");
-    parser.AddOption("pcb", "pcb_file", "Path to KiCad PCB file for testing", wxCMD_LINE_VAL_STRING);
-
-    // We must call the base class method to parse the command line
-    if (parser.Parse(false) != 0)
-    {
-        // This is not a fatal error, just an indication of bad command line
-        // in GUI mode. We can ignore it and proceed.
-    }
+    parser.AddOption("p", "pcb", "Path to KiCad PCB file for testing", wxCMD_LINE_VAL_STRING);
+    parser.Parse(false);
 
     if (parser.Found("t"))
     {
-        // The test runner returns false to prevent the GUI event loop
-        return RunHeadlessTest();
+        wxString pcbFile;
+        if (!parser.Found("p", &pcbFile)) {
+            wxFprintf(stderr, "Error: --pcb <file> is required in test mode.\n");
+            return false;
+        }
+        // Returning false from OnInit exits without starting the GUI event loop.
+        return RunHeadlessTest(pcbFile);
     }
 
     MyFrame *frame = new MyFrame();
@@ -111,36 +114,22 @@ bool MyApp::OnInit()
     return true;
 }
 
-bool MyApp::RunHeadlessTest()
+bool MyApp::RunHeadlessTest(const wxString& pcbFile)
 {
-    wxCmdLineParser parser(argc, argv);
-    parser.AddOption("pcb", "pcb_file", "Path to KiCad PCB file for testing", wxCMD_LINE_VAL_STRING);
-    parser.Parse();
-
-    wxString pcbFile;
-    if (!parser.Found("pcb", &pcbFile)) {
-        wxFprintf(stderr, "Error: --pcb argument is required for test mode.\n");
-        return false;
-    }
-
     AutorouterCore core;
-    if (!core.loadPcbFile(pcbFile.ToStdString())) {
-        wxFprintf(stderr, "Error: Failed to load PCB file '%s'.\n", pcbFile.ToStdString());
+    if (!core.loadPcbFile(pcbFile.utf8_string())) {
+        wxFprintf(stderr, "Error: %s\n", wxString::FromUTF8(core.getLastError()));
         return false;
     }
 
     RoutingSettings settings;
-    wxArrayInt netsToRoute; // Route all nets for now
-    const auto& allNets = core.getPcbData()->GetNets();
-    for (size_t i = 0; i < allNets.size(); ++i) {
-        netsToRoute.Add(i);
-    }
-
+    const std::vector<int> netsToRoute = core.getPcbData()->GetRoutableNetCodes();
     RoutingResult result = core.Route(settings, netsToRoute);
 
     // Print results to stdout in JSON format
     wxPrintf("{\n");
     wxPrintf("  \"success\": %s,\n", result.success ? "true" : "false");
+    wxPrintf("  \"message\": \"%s\",\n", wxString::FromUTF8(result.message));
     wxPrintf("  \"routing_time_ms\": %.2f,\n", result.time_ms);
     wxPrintf("  \"nets_total\": %d,\n", result.nets_total);
     wxPrintf("  \"nets_routed\": %d,\n", result.nets_routed);
@@ -255,22 +244,25 @@ void MyFrame::OnOpenKicad(wxCommandEvent& event)
     if (openFileDialog.ShowModal() == wxID_CANCEL)
         return; // The user cancelled
 
-    if (m_core->loadPcbFile(openFileDialog.GetPath().ToStdString()))
+    if (!m_core->loadPcbFile(openFileDialog.GetPath().utf8_string()))
     {
-        m_canvas->SetPcbData(m_core->getPcbData().get());
-        m_canvas->ZoomToFit();
-
-        // Populate the layer control panel
-        auto layerNames = m_core->getPcbData()->GetUniqueLayerNames();
-        m_layerPanel->PopulateLayers(layerNames);
-        m_canvas->GetLayerColors().PopulateFromLayers(layerNames);
-
-        // A new design is loaded, so any previous session file path is invalid
-        m_sessionFilePath.clear();
-        m_saveMenuItem->Enable(true);
-        m_saveAsMenuItem->Enable(true);
-        SetTitle(wxString::Format("PCB Autorouter - %s", openFileDialog.GetPath()));
+        wxMessageBox(wxString::FromUTF8(m_core->getLastError()), "Could not open PCB", wxOK | wxICON_ERROR, this);
+        return;
     }
+
+    m_canvas->SetPcbData(m_core->getPcbData().get());
+    m_canvas->ZoomToFit();
+
+    // Populate the layer control panel
+    auto layerNames = PcbCanvas::GetDisplayLayerNames(*m_core->getPcbData());
+    m_layerPanel->PopulateLayers(layerNames);
+    m_canvas->GetLayerColors().PopulateFromLayers(layerNames);
+
+    // A new design is loaded, so any previous session file path is invalid
+    m_sessionFilePath.clear();
+    m_saveMenuItem->Enable(true);
+    m_saveAsMenuItem->Enable(true);
+    SetTitle(wxString::Format("PCB Autorouter - %s", openFileDialog.GetPath()));
 }
 
 void MyFrame::OnOpenRoutingSession(wxCommandEvent& event)
@@ -349,28 +341,36 @@ void MyFrame::OnToggleNightMode(wxCommandEvent& event)
 
 void MyFrame::OnAutorouter(wxCommandEvent& event)
 {
-    const auto& nets = m_core->getPcbData()->GetNets();
-    if (nets.empty())
+    const auto board = m_core->getPcbData();
+    const std::vector<int> netCodes = board ? board->GetRoutableNetCodes() : std::vector<int>{};
+    if (netCodes.empty())
     {
-        wxMessageBox("Please open a KiCad PCB file with defined nets first.", "No Nets Loaded", wxOK | wxICON_INFORMATION, this);
+        wxMessageBox("Please open a KiCad PCB file with nets to route first.", "No Nets Loaded", wxOK | wxICON_INFORMATION, this);
         return;
     }
 
     wxArrayString netNames;
-    netNames.reserve(nets.size());
-    for(const auto& net : nets) {
-        netNames.Add(net);
+    netNames.reserve(netCodes.size());
+    for (int code : netCodes) {
+        netNames.Add(wxString::FromUTF8(board->GetNetName(code)));
     }
 
     AutorouterDialog dlg(this, netNames);
     if (dlg.ShowModal() == wxID_OK)
     {
-        wxArrayInt selections = dlg.GetSelectedNets();
-        int passes = dlg.GetRoutingPasses();
+        // The dialog lists routable nets in order; map list positions back to net codes.
+        std::vector<int> selectedCodes;
+        for (int index : dlg.GetSelectedNets()) {
+            selectedCodes.push_back(netCodes[index]);
+        }
 
-        RoutingSettings settings{passes};
-        m_core->Route(settings, selections); // In a real app, this should be in a thread
-        SetStatusText("Routing complete.", 0);
+        RoutingSettings settings;
+        settings.routing_passes = dlg.GetRoutingPasses();
+        // TODO(gui): run on a worker thread with progress (planned GUI step).
+        RoutingResult result = m_core->Route(settings, selectedCodes);
+        SetStatusText(wxString::Format("Routed %d/%d nets. %s", result.nets_routed, result.nets_total,
+                                       wxString::FromUTF8(result.message)), 0);
+        m_canvas->Refresh();
     }
 }
 

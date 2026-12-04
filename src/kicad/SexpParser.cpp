@@ -1,92 +1,111 @@
 #include "kicad/SexpParser.h"
+#include <stdexcept>
 
-// Public static method
-SexpNode SexpParser::parse(const std::string& input) {
+namespace {
+// std::isspace has undefined behaviour for negative chars (UTF-8 bytes), so
+// classify whitespace explicitly.
+bool isSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+} // namespace
+
+SexpNode SexpParser::parse(const std::string& input)
+{
     SexpParser parser(input);
-    return parser.parseNode();
+    SexpNode root = parser.parseNode();
+    parser.skipWhitespace();
+    if (!parser.eof()) {
+        parser.fail("Unexpected content after the top-level expression");
+    }
+    return root;
 }
 
-// Private constructor
-SexpParser::SexpParser(const std::string& input) : m_input(input), m_pos(0) {}
+SexpParser::SexpParser(const std::string& input) : m_input(input)
+{
+    // Skip a UTF-8 byte order mark if present.
+    if (m_input.size() >= 3 && m_input.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+        m_pos = 3;
+    }
+}
 
-// Main parsing routine for a single node
-SexpNode SexpParser::parseNode() {
+void SexpParser::fail(const std::string& message) const
+{
+    throw std::runtime_error(message + " at byte offset " + std::to_string(m_pos));
+}
+
+SexpNode SexpParser::parseNode()
+{
     skipWhitespace();
     if (eof()) {
-        throw std::runtime_error("Unexpected end of input while parsing node.");
+        fail("Unexpected end of input");
     }
-
     if (peek() == '(') {
         return SexpNode{parseList()};
-    } else {
-        return SexpNode{parseAtom()};
     }
+    if (peek() == ')') {
+        fail("Unexpected ')'");
+    }
+    return SexpNode{parseAtom()};
 }
 
-// Parses a list starting with '('
-SexpList SexpParser::parseList() {
-    get(); // Consume '('
+SexpList SexpParser::parseList()
+{
+    ++m_pos; // consume '('
     SexpList list;
     while (true) {
         skipWhitespace();
         if (eof()) {
-            throw std::runtime_error("Unmatched opening parenthesis.");
+            fail("Unmatched '('");
         }
         if (peek() == ')') {
-            get(); // Consume ')'
-            break;
+            ++m_pos;
+            return list;
         }
         list.push_back(parseNode());
     }
-    return list;
 }
 
-// Parses an atom (quoted or unquoted string)
-SexpAtom SexpParser::parseAtom() {
-    skipWhitespace();
+SexpAtom SexpParser::parseAtom()
+{
+    std::string atom;
     if (peek() == '"') {
-        // Quoted string
-        get(); // Consume opening '"'
-        std::string atom;
+        ++m_pos; // opening quote
         while (!eof() && peek() != '"') {
-            // KiCad format doesn't seem to use escape sequences like \",
-            // so we'll keep it simple for now.
-            atom += get();
+            char c = m_input[m_pos++];
+            if (c == '\\' && !eof()) {
+                char e = m_input[m_pos++];
+                switch (e) {
+                    case 'n': atom += '\n'; break;
+                    case 't': atom += '\t'; break;
+                    case 'r': atom += '\r'; break;
+                    default:  atom += e;    break; // \" \\ and anything else
+                }
+            } else {
+                atom += c;
+            }
         }
         if (eof()) {
-            throw std::runtime_error("Unmatched quote in string literal.");
+            fail("Unterminated string literal");
         }
-        get(); // Consume closing '"'
-        return atom;
-    } else {
-        // Unquoted atom
-        std::string atom;
-        while (!eof() && !isspace(peek()) && peek() != '(' && peek() != ')') {
-            atom += get();
-        }
-        if (atom.empty()) {
-            throw std::runtime_error("Expected an atom but found none.");
-        }
+        ++m_pos; // closing quote
         return atom;
     }
-}
 
-void SexpParser::skipWhitespace() {
-    while (!eof() && isspace(peek())) {
-        m_pos++;
+    while (!eof()) {
+        char c = peek();
+        if (isSpace(c) || c == '(' || c == ')' || c == '"') {
+            break;
+        }
+        atom += c;
+        ++m_pos;
     }
+    return atom;
 }
 
-char SexpParser::peek() {
-    if (eof()) return '\0';
-    return m_input[m_pos];
-}
-
-char SexpParser::get() {
-    if (eof()) return '\0';
-    return m_input[m_pos++];
-}
-
-bool SexpParser::eof() {
-    return m_pos >= m_input.length();
+void SexpParser::skipWhitespace()
+{
+    while (!eof() && isSpace(peek())) {
+        ++m_pos;
+    }
 }

@@ -1,28 +1,29 @@
 #ifndef AUTOROUTER_CORE_H
 #define AUTOROUTER_CORE_H
 
+#include <functional>
 #include <memory>
 #include <string>
-
-// For wxArrayInt
-#include <wx/dynarray.h>
-int WX_DECLARE_ARRAY_INT(int, wxArrayInt);
+#include <vector>
 
 class PcbData;
-class PcbParser;
 
 struct RoutingSettings {
     int routing_passes = 10;
-    // Other settings like track width, clearance, etc. can be added here.
+    // Track width, clearance, via sizes etc. will be added with the router.
+
+    /** Optional progress reporting; called from the routing thread. */
+    std::function<void(const std::string&)> progress_callback;
 };
 
 struct RoutingResult {
     bool success = false;
+    std::string message;          // human-readable summary or error
     double time_ms = 0.0;
-    int nets_total = 0;
-    int nets_routed = 0;
-    double total_track_length = 0.0;
-    int via_count = 0;
+    int nets_total = 0;           // nets requested
+    int nets_routed = 0;          // nets fully connected
+    double total_track_length = 0.0; // mm of new track
+    int via_count = 0;            // new vias
 };
 
 class AutorouterCore {
@@ -31,19 +32,33 @@ public:
     ~AutorouterCore();
 
     /**
-     * @brief Loads a PCB from a file.
-     * @param filePath The path to the PCB file.
-     * @return true on success, false on failure.
+     * @brief Loads a .kicad_pcb file, replacing any board already loaded.
+     * @param utf8Path Path encoded as UTF-8.
+     * @return true on success; otherwise getLastError() explains why.
      */
-    bool loadPcbFile(const std::string& filePath);
+    bool loadPcbFile(const std::string& utf8Path);
 
-    std::shared_ptr<PcbData> getPcbData() const;
+    const std::string& getLastError() const { return m_lastError; }
 
-    RoutingResult Route(const RoutingSettings& settings, const wxArrayInt& netsToRoute);
+    /** The loaded board, or nullptr if none is loaded. */
+    std::shared_ptr<PcbData> getPcbData() const { return m_pcbData; }
+
+    /** Uses an already-parsed board (from a cache, a test, or the GUI). */
+    void setPcbData(std::shared_ptr<PcbData> board)
+    {
+        m_pcbData = std::move(board);
+        m_lastError.clear();
+    }
+
+    /**
+     * @brief Routes the given nets.
+     * @param netCodes KiCad net codes (see PcbData::GetRoutableNetCodes()).
+     */
+    RoutingResult Route(const RoutingSettings& settings, const std::vector<int>& netCodes);
 
 private:
-    std::unique_ptr<PcbParser> m_parser;
     std::shared_ptr<PcbData> m_pcbData;
+    std::string m_lastError;
 };
 
 #endif // AUTOROUTER_CORE_H

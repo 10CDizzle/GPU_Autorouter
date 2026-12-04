@@ -1,6 +1,6 @@
 #pragma once
 
-#include "PcbData.h"
+#include "core/PcbData.h"
 #include <vector>
 #include <queue>
 #include <map>
@@ -40,7 +40,7 @@ public:
     std::vector<GridPoint> FindPath(GridPoint start, GridPoint end);
 
     // Coordinate conversion and accessors
-    GridPoint WorldToGrid(const wxPoint2DDouble& worldPos) const;
+    GridPoint WorldToGrid(const Vec2& worldPos) const;
     double GetResolution() const { return m_resolution; }
 
 private:
