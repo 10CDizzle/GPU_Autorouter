@@ -18,10 +18,12 @@ On an RTX 4090 against the same router on the CPU (Release build):
 
 | Board | CPU | GPU | Speed-up |
 |---|---|---|---|
-| A64-OlinuXino (6 layers, 411 nets) | ~130 s, 391 nets | ~22-25 s, 378-392 nets | **~5x** |
-| RoyalBlue54L-Feather (8 layers) | ~27 s, 48 nets | ~5 s, 44-51 nets | **~5.5x** |
-| interf_u (2 layers, 110 nets) | 18-33 s, 104-110 nets | 6-10 s, 100-109 nets | **~3x** |
-| small boards (9-49 nets) | 0.02-0.8 s | 0.07-0.6 s | about equal |
+| A64-OlinuXino (6 layers, 411 nets) | ~117 s, 384 nets | ~25-30 s, 380-391 nets | **~4x** |
+| RoyalBlue54L-Feather (8 layers) | ~15 s, 47 nets | ~3-4 s, 46-50 nets | **~4.5x** |
+| interf_u (2 layers, 110 nets) | 19-35 s, 103-109 nets | 6-8 s, 102-107 nets | **~3x** |
+| small boards (9-49 nets) | 0.02-0.9 s | 0.08-0.7 s | about equal |
+
+(December 2026, with target bounds; they made the CPU faster too, see below.)
 
 On small boards about 70 ms of CUDA start-up evens things out. The GPU is the default whenever one is
 present, and the CPU takes over when it isn't.
@@ -140,6 +142,40 @@ search that floods much of the board. No batching can shorten that. On interf_u 
 batches were slower, and clusters cost StickHub a net in most runs. Both are off by default and
 available as experiments (`RoutingSettings::validate_batches`, `cluster_min_groups`).
 
+## Cheaper searches: target bounds
+
+Since the time is in long searches, the next step was to look at what they do. The router can log
+every search above a size (`AUTOROUTER_LOG_SEARCHES`) and break each pass down by search size
+(`AUTOROUTER_PASS_STATS`). On A64 the late passes each ran 10-30 searches of 1-5 million
+expansions, on a grid of 4.2 million cells: they flooded the board. Most of them then took
+almost the straight route, e.g. a pad 8 cells away reached by a 19-cell path after 3.8 million
+expansions. By pass 10 crossing one contested cell costs as much as ~100 mm of track, so A\* has
+to rule out every detour on the board before it accepts the crossing.
+
+Three ways to bound those floods were measured (CPU: five bend costs per variant, since a single
+run of a chaotic router proves little; GPU: 3-5 runs):
+
+| Idea | Result |
+|---|---|
+| **Search windows** in negotiation (a box around the two pads, grown when a path reaches its edge, as in VPR) | ~40% faster, but A64 routed ~8 nets fewer and interf_u ~5: some floods find detours negotiation needs. Off; `AUTOROUTER_WINDOW_MM`. |
+| **Capping the congestion price** (it grows to ~1,900) | at 100: A64 12% less work with the same completion, no gain elsewhere; at 30: nets lost. Off; `AUTOROUTER_PRESENT_CAP`. |
+| **Target bounds** (an exact, sharper estimate near walled-in pads: see [How it works](2-how-it-works.md#a-sharper-estimate-near-the-target)) | same cheapest paths, much less work where pads are walled in. **On by default.** |
+
+Measured with target bounds (search work = expansions on the CPU, critical path on the GPU):
+
+| Board | CPU, 5 bend costs: nets | CPU: search work | GPU: critical path | GPU: time |
+|---|---|---|---|---|
+| RoyalBlue | 48.6 -> 48.8 | **-45%** | **-54%** | 5.7 s -> 3.2 s |
+| A64 | 387.0 -> 387.0 | **-23%** | -16% | ~7% faster |
+| interf_u | 106.6 -> 105.6 | -1% | about equal | about equal |
+| StickHub | 44.8 -> 44.8 | -7% | - | - |
+
+The bound is computed on the CPU, so on the GPU only pads whose last search expanded 5,000+ cells
+get one; on A64 that is still ~2.4 s of a ~27 s run. On the GPU, A64 averaged about 384 nets with
+bounds against 387 without (20 and 11 runs), inside its 380-391 spread; the CPU shows no difference.
+What is left on A64 are floods caused by congestion *along* the route, which a bound around the
+target cannot see; the next lever there is the congestion schedule itself.
+
 ## Results vary a little from run to run
 
 Two GPU threads can offer the same cell exactly the same cost at the same moment; which one wins
@@ -148,7 +184,7 @@ is.
 
 Negotiated routing is **chaotic**: a tiny difference early on grows into a different final layout.
 That is why GPU results are given as ranges. The CPU router is exactly as sensitive. Changing its
-bend cost by only ±10% moves interf_u between 104 and 110 routed nets. The two back ends show the
+bend cost by ±10-20% moves interf_u between 103 and 109 routed nets. The two back ends show the
 same spread of completion; the CPU is simply repeatable, which is why it is the reference in tests.
 
 ## What we tried that didn't help
@@ -161,6 +197,8 @@ retried blindly.
 | **Let overlapping nets share a batch** (far bigger batches) | 3x faster on interf_u, but completion fell from ~106 to 96/110. Nets that can't see each other keep fleeing into the same free space, so negotiation stops converging. Kept as an experiment knob only. |
 | **Search for several pads of one net per step** (more parallelism for big nets) | No faster and slightly worse completion on all three large boards. A launch lasts as long as its longest search, and the extra searches go to farther pads, so they are the long ones. Off by default. |
 | **Validated batches and clusters** (bigger batches, fewer steps) | Correct, but no faster; see above. Off by default. |
+| **Negotiation windows, a congestion-price cap** | Faster, but fewer nets (windows), or a gain on one board only (cap); see target bounds above. |
+| **Weighted A\*** (estimate x 1.2-1.5) | Little gain and more copper: the floods are not long straight searches. `AUTOROUTER_HEURISTIC_WEIGHT`. |
 | **A narrower band** (12-16 pitches instead of 32) | Faster over the first 2-3 passes, but slower over full runs, whose later passes spread costs wider. |
 | **Issuing every memory read up front** (latency hiding) | Barely helped. Measuring cycles per round showed the kernel was limited by memory *throughput*, not latency, which led to the 8-threads-per-cell layout instead. |
 
@@ -168,9 +206,11 @@ retried blindly.
 
 - A round costs about 20,000-30,000 GPU cycles for about 250-450 expansions. The kernel is limited
   by one SM's scattered memory throughput.
-- **The time is in long searches, not in the number of steps** (see above). Cheaper searches
-  would help: a gentler congestion-cost schedule, a better heuristic, or one search spread over
-  several SMs.
+- **The time is in long searches, not in the number of steps** (see above). Target bounds took out
+  the floods around walled-in pads; what is left (congestion along a route) needs a gentler
+  congestion-cost schedule, or one search spread over several SMs.
+- Target bounds are computed on the CPU, one after another (~2.4 s on A64). Computing them on the
+  GPU, or in parallel threads, would remove that.
 - `RouteBoard` prints the **critical path**: the expansions of the largest search in each step,
   summed. It approximates GPU time without the machine-load noise of wall-clock timings.
 - The router's own bookkeeping (claiming and releasing halos) is still sequential on the CPU; it's
@@ -188,6 +228,13 @@ retried blindly.
 | `AUTOROUTER_CLUSTERS=N` | Grow nets of N+ pads in clusters - experiment (0 = off, the default) |
 | `AUTOROUTER_CLUSTER_MERGE=0` | With clusters: join them to the root's one by one instead of merging in rounds |
 | `AUTOROUTER_BATCH_VALIDATE=1` | Validated batches - experiment (`AUTOROUTER_BATCH_TILE=mm`: footprint tile size, default 2) |
+| `AUTOROUTER_PASS_STATS=1` | Per pass: searches and expansions by search size (decades), and the critical path |
+| `AUTOROUTER_LOG_SEARCHES=N` | One line per search of N+ expansions: net, size, how far the path strays, its cost and bound |
+| `AUTOROUTER_TARGET_BOUND_MM=m` | Target bound box margin (default 2, 0 = off; also `RouteBoard --target-bound`) |
+| `AUTOROUTER_BOUND_MIN_EXP=N` | Bound only pads whose last search expanded N+ cells (default 5000) |
+| `AUTOROUTER_WINDOW_MM=m` | Negotiation windows - experiment (`AUTOROUTER_WINDOW_GROW_CONFLICT=1`: also grow while in conflict) |
+| `AUTOROUTER_PRESENT_CAP=f` | Cap the present-congestion factor - experiment |
+| `AUTOROUTER_HEURISTIC_WEIGHT=w` | Weighted A\* on both back ends - experiment |
 
 The test suite (`tests/CudaSearchTests.cpp`) runs the GPU search side by side with the CPU A\* on
 real board grids with random congestion. It checks that both agree on whether a path exists, that

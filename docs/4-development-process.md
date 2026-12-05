@@ -201,6 +201,53 @@ What this shows about the process:
 - **Look at the data when a number surprises you.** That is how the teardrops were found.
 - **An independent check pays for itself.** It found real bugs on the first day.
 
+## Case study: making the searches cheaper
+
+The bigger-batches work had shown that the time is in a few long searches. This round started by
+asking what those searches actually do, rather than how to run more of them.
+
+**Look before fixing.** Two new diagnostics (search sizes per pass, and a log line per big search)
+showed that late-pass searches flooded the whole board and then mostly took the straight route.
+The flood was A\* proving that no detour beat crossing a contested cell, once crossing one cost as
+much as 100 mm of track.
+
+**Judge variants over several settings.** Negotiated routing is chaotic, so each candidate was run
+over five bend costs on the deterministic CPU, plus several GPU runs. That decided things a single
+run could not: search windows were ~40% faster but cost nets on two boards, a cap on the congestion
+price helped one board only, and only the exact option kept completion everywhere: a sharper
+estimate near walled-in pads (target bounds).
+
+**Exactness is tested, not assumed.** A new test runs every search with and without the bound and
+requires the same path cost, on both back ends (with bend costs off, where the search is provably
+optimal). Measuring caught the first version doing *more* work: its estimate was correct but not
+consistent, so the CPU search revisited cells. The fix made the estimate consistent and the
+revisiting unnecessary. The test itself had a bug at first: its wall of congestion was one cell
+thick, and diagonal steps slipped through it.
+
+**Baselines can be lucky.** The CPU test baselines are taken at the default bend cost, and that
+setting happened to suit the old code: interf_u routed 110 nets there but 104-110 across bend
+costs. With target bounds the default-setting numbers dropped (interf_u 110 -> 109, A64 391 -> 384)
+while the five-setting averages held (A64 387.0 -> 387.0). The baselines were lowered, with the
+reason in a comment, rather than tuning the feature to the lucky setting.
+
+**A slowdown that wasn't.** A64 seemed to have become 20% slower on the GPU. Timing the old and
+new binaries alternately showed the same time per unit of search work; the difference was in how
+much searching that particular run needed, which varies by ±10% from run to run.
+
+**A test scenario can be wrong, and still find a real bug.** The first test for keeping pre-routed
+copper kept every other track segment of every net. On StickHub that scattered dangling copper
+everywhere, and a third of the nets failed. The picture showed it was the scenario, not the router,
+so the test now keeps whole nets there. But the same test made the independent checker report a
+clearance violation, and that one was real and older than the feature: a net could use any cell of
+its own pads, even next to another net's fixed via, and a track centred on the pad's edge reached
+past it. Keeping copper made fixed vias next to pads common enough to show it.
+
+**And one thing is still open.** In one of roughly a hundred GPU runs of A64 that day, the checker
+reported one clearance violation. Forty-five further runs, with and without the new feature, were
+clean, and GPU runs can't be replayed. It may have been the pad-edge bug above, which can occur
+wherever fixed copper of other nets sits next to pads, but that is unproven, so it is recorded on
+the [roadmap page](8-status-and-roadmap.md) rather than claimed fixed.
+
 ## A typical change, end to end
 
 1. **Reproduce and measure.** Run `RouteBoard` on the affected boards; note completion, time and the

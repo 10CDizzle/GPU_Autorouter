@@ -20,6 +20,8 @@
 | Command-line routing with statistics and pictures | done |
 | Copper pours: refilled around new copper, connecting their nets; checked independently | done, opt-in (`--pours`) |
 | Saving the routed board as a `.kicad_pcb` (KiCad 4-10 formats) | done; not yet opened in KiCad itself (no KiCad on the dev machine) |
+| Keeping pre-routed copper: route only what existing tracks and vias leave open | done, opt-in (`--keep-routing`) |
+| Target bounds: an exact, sharper search estimate near walled-in pads | done, on by default |
 
 ### Results on the sample boards
 
@@ -28,20 +30,23 @@ RTX 4090, Release build. GPU ranges reflect run-to-run variation (see the
 
 | Board | Nets | CPU | GPU |
 |---|---|---|---|
-| ecc83-pp | 9 | 9, 0.02 s | 9, 0.07 s |
-| StickHub | 45 | 45, 0.3 s | 45, 0.3 s |
-| Thermal_Camera | 49 | 49, 0.8 s | 49, 0.5 s |
-| pic_programmer | 34 | 34, 0.6 s | 34, 0.6 s |
-| interf_u | 110 | 110 (104-110 across settings), 18-33 s | 100-109, 6-10 s |
-| A64-OlinuXino | 411 | 391, ~130 s | 378-392, ~22-25 s |
-| RoyalBlue54L-Feather | 69 | 48, ~27 s | 44-51, ~5 s |
+| ecc83-pp | 9 | 9, 0.02 s | 9, 0.08 s |
+| StickHub | 45 | 45, 0.3 s | 45, 0.2 s |
+| Thermal_Camera | 49 | 49, 0.9 s | 49, 0.6 s |
+| pic_programmer | 34 | 34, 0.6 s | 34, 0.7 s |
+| interf_u | 110 | 109 (103-109 across settings), 19-35 s | 102-107, 6-8 s |
+| A64-OlinuXino | 411 | 384 (384-390 across settings), ~117 s | 380-391, ~25-30 s |
+| RoyalBlue54L-Feather | 69 | 47 (47-50 across settings), ~15 s | 46-50, ~3-4 s |
 | unroutable (hand-made) | 3 | 2 (by design) | 2 |
+
+"Across settings" is the spread over bend costs 0.16-0.24 mm: negotiated routing is chaotic, so one
+setting's count is partly luck (see [Process](4-development-process.md#case-study-making-the-searches-cheaper)).
 
 Every result: zero clearance violations, every routed net connected.
 
 ![A64-OlinuXino autorouted on the GPU](images/A64_after.jpg)
 
-*A64-OlinuXino, six layers and 411 nets, routed on the GPU in about 25 seconds. Original copper that
+*A64-OlinuXino, six layers and 411 nets, routed on the GPU in under 30 seconds. Original copper that
 was kept (not rerouted) is grey; dashed lines are the remaining unrouted connections.*
 
 ## Known limitations
@@ -55,8 +60,9 @@ was kept (not rerouted) is grey; dashed lines are the remaining unrouted connect
   listed removed tracks keep their now-missing members (KiCad skips them). The writer is verified by
   re-reading its output with this project's parser and checks, not yet by KiCad's own DRC.
 - **Through vias only.** Blind and buried vias (between inner layers only) aren't used.
-- **Existing routing of the nets being routed is replaced.** Keeping hand-routed pieces and routing
-  around them isn't supported yet (copper of *other* nets is respected).
+- **Kept routing is taken as it is.** With `--keep-routing` the router routes around existing
+  copper but never moves it, and it can't route a net tightly beside a kept one: a pair's second
+  half next to a hand-routed first half needs the pair's spacing, closer than the grid allows.
 - **45-degree grid geometry.** No any-angle or arc routing; no length matching or differential pairs.
 - **Windows only, so far.** The core is portable C++17, but the build and the app are tested only on
   Windows.
@@ -66,7 +72,8 @@ was kept (not rerouted) is grey; dashed lines are the remaining unrouted connect
 
 Roughly in order of value:
 
-1. ~~**Copper pours**~~ - done, opt-in. Results with pours on vs off (CPU reference):
+1. ~~**Copper pours**~~ - done, opt-in. Results with pours on vs off (CPU reference, measured when
+   pours were added; with target bounds they are 105 / 109, 46 / 47, 383 / 384 and 44 / 45):
 
    | Board | Nets routed (on / off) | Copper saved |
    |---|---|---|
@@ -88,12 +95,16 @@ Roughly in order of value:
    the time is in a few long searches in the late, congested passes. Both are off by default
    (see the [GPU page](3-gpu-acceleration.md#are-bigger-batches-worth-it-measured-no)); the lever
    moved to item 7.
-4. **Keep pre-routed copper** of the nets being routed, and route around it.
+4. ~~**Keep pre-routed copper**~~ - done: `--keep-routing`, or the checkbox in the routing dialog.
+   Pads joined by a net's existing copper count as connected, and new routes may join it anywhere.
+   Every fully routed sample board needs no new copper with pours on too.
 5. **Blind/buried vias** for boards that allow them.
 6. **Linux build** and continuous integration running the fast suite and the CPU `[slow]` suite.
 7. **Router quality and search cost:** better net ordering, pin swapping, length-aware costs for
-   high-speed nets. A gentler congestion-cost schedule (late-pass searches flood the board) is now
-   also the main lever for GPU speed.
+   high-speed nets. Search cost: ~~target bounds~~ done (RoyalBlue's search work halved on both back
+   ends, A64's down 16-23%; see the [GPU page](3-gpu-acceleration.md#cheaper-searches-target-bounds)).
+   Next: a gentler congestion-cost schedule for the floods that remain on A64, and computing the
+   bounds on the GPU (~2.4 s of an A64 run).
 
 ## Open questions
 
@@ -102,6 +113,11 @@ Roughly in order of value:
   the original tracks used are too narrow to reroute once the pour's clearance is added.
 - Is a **multi-threaded CPU search** worth adding as a middle option for machines without a GPU?
   It would use the same batches the GPU uses.
+- **One unexplained clearance violation.** In one of about a hundred GPU runs of A64 (December
+  2026) the checker reported a single violation; 45 further runs were clean, and GPU runs can't be
+  replayed. A pad-edge bug fixed the same day could have caused it (it allowed a violation wherever
+  fixed copper of another net sits next to a pad), but the violation's details weren't recorded, so
+  that is unproven. `RouteBoard` now prints each violation, and the checker runs on every result.
 
 ---
 

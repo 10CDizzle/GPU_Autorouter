@@ -33,20 +33,23 @@ vary slightly from one run to the next ([why](docs/3-gpu-acceleration.md#results
 
 | Board | Layers | Nets | Nets routed (CPU / GPU) | Time on CPU | Time on GPU |
 |---|---|---|---|---|---|
-| ecc83-pp (tube preamp) | 2 | 9 | 9 / 9 | 0.02 s | 0.07 s |
-| StickHub (USB hub, fine pitch) | 2 | 45 | 45 / 45 | 0.3 s | 0.3 s |
-| Thermal_Camera (dense SMD) | 2 | 49 | 49 / 49 | 0.8 s | 0.5 s |
-| pic_programmer (through-hole) | 2 | 34 | 34 / 34 | 0.6 s | 0.6 s |
-| interf_u | 2 | 110 | 110 / 100-109 | 18-33 s | **6-10 s** |
-| A64-OlinuXino (Linux computer, BGA) | 6 | 411 | 391 / 378-392 | ~130 s | **~22-25 s** |
-| RoyalBlue54L-Feather | 8 | 69 | 48 / 44-51 | ~27 s | **~5 s** |
+| ecc83-pp (tube preamp) | 2 | 9 | 9 / 9 | 0.02 s | 0.08 s |
+| StickHub (USB hub, fine pitch) | 2 | 45 | 45 / 45 | 0.3 s | 0.2 s |
+| Thermal_Camera (dense SMD) | 2 | 49 | 49 / 49 | 0.9 s | 0.6 s |
+| pic_programmer (through-hole) | 2 | 34 | 34 / 34 | 0.6 s | 0.7 s |
+| interf_u | 2 | 110 | 109 / 102-107 | 19-35 s | **6-8 s** |
+| A64-OlinuXino (Linux computer, BGA) | 6 | 411 | 384 / 380-391 | ~117 s | **~25-30 s** |
+| RoyalBlue54L-Feather | 8 | 69 | 47 / 46-50 | ~15 s | **~3-4 s** |
 
-On the large boards the GPU is **4-6x faster** than the CPU, at the same completion level. Every
+On the large boards the GPU is **3-4.5x faster** than the CPU, at the same completion level. Every
 result has zero clearance violations and every net reported as routed is fully connected.
+(Completion moves by a few nets with small changes of settings; the CPU figures are one setting's.)
 Where a board doesn't reach 100%, the missing nets sit in very dense areas, such as the memory and
 processor of the A64. The router can also use the boards' **copper pours** (planes) to connect
 their nets (`--pours`), which saves 10-35% of the copper; it is opt-in because it completes a few
-nets fewer on the dense boards. See [Status and roadmap](docs/8-status-and-roadmap.md).
+nets fewer on the dense boards. It can also **keep existing routing** (`--keep-routing`): tracks you
+have routed by hand stay, and only the connections they leave open are routed. See
+[Status and roadmap](docs/8-status-and-roadmap.md).
 
 ---
 

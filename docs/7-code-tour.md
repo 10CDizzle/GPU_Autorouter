@@ -36,11 +36,11 @@ The test executable links only the core libraries, so a violation breaks the bui
 | `PcbParser.h/.cpp` | S-expression tree -> `PcbData`, all KiCad versions; applies `.kicad_pro` net classes |
 | `Json.h/.cpp` | A small JSON reader for `.kicad_pro` files |
 | `RoutingTypes.h/.cpp` | `RoutingSettings`, `NetRules`, `RoutingResult`, `RoutingStats`, `SearchBackend` |
-| `RoutingGrid.h/.cpp` | The 3D grid: obstacle maps per rule set, via maps, terminal cells of pads |
-| `PathSearch.h/.cpp` | The `PathSearch` interface, `SearchCosts`, the CPU `AStarSearch`, `CreatePathSearch()` |
+| `RoutingGrid.h/.cpp` | The 3D grid: obstacle maps per rule set, via maps, pad maps, terminal cells of pads |
+| `PathSearch.h/.cpp` | The `PathSearch` interface, `SearchCosts`, the CPU `AStarSearch`, `TargetBound()` (the sharper estimate near a target), `CreatePathSearch()` |
 | `CudaSearch.h/.cu` | The GPU back end (compiled only when CUDA is found) |
 | `GridRouter.h/.cpp` | Negotiated congestion: jobs per net, batches, halos, rip-up, strict pass, emitting tracks |
-| `BoardCheck.h/.cpp` | Independent clearance and connectivity checks; `PourRefill` (pours refilled around new copper); `CopperIndex` for exact gap queries |
+| `BoardCheck.h/.cpp` | Independent clearance and connectivity checks; `PourRefill` (pours refilled around new copper); `ConnectedCopper` (a net's connected pieces, for keeping pre-routes); `CopperIndex` for exact gap queries |
 | `SvgExport.h/.cpp` | Board -> SVG picture (used by `RouteBoard`) |
 | `PcbWriter.h/.cpp` | Routed board -> `.kicad_pcb`: edits a copy of the source text, in its own dialect |
 | `AutorouterCore.h/.cpp` | The facade: load a file, `DefaultSettingsFor(board)`, `Route(settings, nets)` |
@@ -64,7 +64,8 @@ auto violations = CheckRoutedClearances(*core.getPcbData(),
 ```
 
 `Route` removes the existing tracks and vias of the nets it routes, then adds new ones (flagged
-`autorouted`) to the board model.
+`autorouted`) to the board model. With `settings.remove_existing_routing = false` it keeps them and
+routes only the connections they leave open.
 
 ## Conventions
 
@@ -104,6 +105,8 @@ inline-board test in `tests/PcbParserTests.cpp` with a hand-computed expectation
 | `RoutingTests.cpp` | synthetic boards with known answers; full routes of every sample board (`[slow]`) |
 | `BoardCheckTests.cpp` | the checker itself |
 | `CudaSearchTests.cpp` | GPU search vs CPU A\* (`[cuda]`) |
+| `SearchBoundTests.cpp` | target bounds: the same path costs with and without them, on both back ends, and less work around walled-in pads |
+| `KeepRoutingTests.cpp` | keeping pre-routed copper: partly routed boards finished, kept copper intact, clean and connected, saved files keep their tracks |
 | `PourTests.cpp` | pour fills, pad-to-pour contact, the refill check, routing through pours (`[pours]`) |
 | `WriterTests.cpp` | routed boards written back and re-read, per file format; untouched items kept verbatim (`[writer]`) |
 | `TestBoards.h/.cpp` | finding the sample boards; `LoadBoardCached()` (Catch2 re-runs a test per section, so boards are parsed once) |

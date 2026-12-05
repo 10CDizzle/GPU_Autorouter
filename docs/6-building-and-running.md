@@ -77,7 +77,8 @@ The **Autorouter dialog** has four tabs:
 
 - **General** - which nets to route, and the number of negotiation passes;
 - **Sizes & Clearances** - rules for nets in the Default class; whether other net classes use their own rules;
-  whether to use the board's copper pours (off by default);
+  whether to use the board's copper pours (off by default); whether to keep the nets' existing
+  tracks and vias and route only what they leave open (off by default: they are replaced);
 - **Layers** - which copper layers may be used;
 - **Advanced** - grid pitch, via cost, bend cost, preferred layer directions (experimental),
   and **Search on the GPU** (on by default when a GPU is available).
@@ -98,7 +99,8 @@ For KiCad 6+ boards the `.kicad_pro` (net classes and design rules) is copied al
 
 After opening the file in KiCad, **refill the pours (B)**: they still hold the fill from before
 routing. Nets the router could not finish have no copper at all in the saved file, because their
-original routing was replaced too; route those by hand in KiCad.
+original routing was replaced too; route those by hand in KiCad. With **keep existing routing** on,
+nothing is removed: the file keeps all its tracks and vias, and the new ones are added.
 
 ---
 
@@ -128,7 +130,9 @@ Nodes:   182008558 expansions (2879773 in failed searches), 31.2 M/s; critical p
 ```
 
 The lines are: what was read (sizes, items, nets, rules and where the rules came from), the routing
-result, the independent check, where the time went, how nets were batched, and the search effort.
+result, the independent check (with a `Violation:` line for each clearance violation, should there
+be one), where the time went (including the target bounds), how nets were batched, and the search
+effort.
 The critical path (largest search per step, summed) tracks GPU time without wall-clock noise.
 
 | Option | Meaning |
@@ -143,6 +147,8 @@ The critical path (largest search per step, summed) tracks GPU time without wall
 | `--wrong-way F` | cost factor against a layer's direction (default 1.5) |
 | `--no-net-classes` | route every net with the Default class rules |
 | `--pours` / `--no-pours` | use the board's copper pours to connect their nets (default off) |
+| `--keep-routing` | keep the nets' existing tracks and vias; route only the connections they leave open |
+| `--target-bound MM` | margin of the target bounds that sharpen the search estimate (default 2, `0` = off) |
 | `--save-board` | also write the routed board as `<out-dir>/<name>_routed.kicad_pcb` (and copy its `.kicad_pro`) |
 | `--gpu` / `--cpu` | force the search back end (default: GPU if available) |
 
@@ -189,6 +195,13 @@ automatically. Then add its baseline to the `[slow]` test in `tests/RoutingTests
 | `AUTOROUTER_BATCH_VALIDATE=1` | experiment: validated batches of overlapping nets (`AUTOROUTER_BATCH_TILE=mm`, default 2) |
 | `AUTOROUTER_POUR_COST=h` | experiment: extra cost for crossing a pour (it lowered completion) |
 | `AUTOROUTER_POUR_DEBUG=1` | print the pads a split pour net leaves isolated |
+| `AUTOROUTER_PASS_STATS=1` | per pass: searches and expansions by search size, and the critical path |
+| `AUTOROUTER_LOG_SEARCHES=N` | one line per search of N+ expansions (net, size, detour, cost, bound) |
+| `AUTOROUTER_TARGET_BOUND_MM=m` | target bound margin (default 2, 0 = off) |
+| `AUTOROUTER_BOUND_MIN_EXP=N` | bound only pads whose last search expanded N+ cells (default 5000) |
+| `AUTOROUTER_WINDOW_MM=m` | experiment: confine negotiated searches to windows (cost nets) |
+| `AUTOROUTER_PRESENT_CAP=f` | experiment: cap the congestion price |
+| `AUTOROUTER_HEURISTIC_WEIGHT=w` | experiment: weighted A\* |
 
 ---
 

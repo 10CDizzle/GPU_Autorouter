@@ -111,7 +111,8 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
 ### Routing Implementation
 
 `AutorouterCore::Route(settings, netCodes)` removes the existing tracks/vias of those nets
-(`remove_existing_routing`) and runs `GridRouter`, which adds `autorouted` tracks and vias to `PcbData`.
+(`remove_existing_routing`, default true) and runs `GridRouter`, which adds `autorouted` tracks and vias
+to `PcbData`.
 
 - Net classes: `PcbData` holds `NetClass`es (index 0 = Default) and a net -> class map, from KiCad 4/5
   `net_class`/`add_net` or the `.kicad_pro` (`PcbParser::ApplyProjectFile`: KiCad 6 per-class `nets`,
@@ -122,7 +123,9 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   *rule set* (distinct `NetRules` among routed nets). Fixed obstacles (pads, remaining copper,
   outline + edge clearance, keepouts) are grown by pair clearance + track_width/2 (+0.2 pitch margin)
   into `TrackOwner(rs)` (0 free, net code, -1 blocked); 2D `ViaOwner(rs)` is grown by pair clearance +
-  via_diameter/2. `PadNet` lets a net enter its own pads.
+  via_diameter/2. `PadNet(rs)` lets a net enter its own pads (even inside neighbouring pads'
+  keep-outs: fine pitch), except where fixed tracks/vias of other nets keep tracks out
+  (`ClosePadCell`: a track on the pad's edge would reach past it); such cells are not pad terminals.
 - `PathSearch` / `AStarSearch`: A* over cells with 8-way moves and through-via layer changes.
   `PathSearch` is the back-end interface (`CreatePathSearch` picks one from `settings.search_backend`);
   `FindPaths` runs a batch of independent searches, and the router reports congestion edits through
@@ -130,6 +133,25 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   (usage, via usage, history, rule set). `bend_cost` (default 0.2 mm per 45 deg, judged from the parent's direction) straightens
   routes; `preferred_directions` (default off: it added vias and lowered completion on the samples)
   penalises moves against a layer's axis.
+- Target bounds (`RoutingSettings::target_bound_mm`, default 2; `RouteBoard --target-bound`): late
+  negotiated searches flooded the board (crossing congestion at present factor ~1000 outweighs any
+  detour). Before a negotiated search of a pad whose last search expanded >= 5000 cells
+  (`kBoundMinExpansions`), `TargetBound` (PathSearch.cpp) runs a backward Dijkstra in a box around
+  the targets (bends ignored -> lower bound), stopping at the first box-edge cell: K. Heuristic =
+  max(octile, dist to box + K) outside, max(octile, min(box cost, K)) inside (`SearchCosts::bound*`,
+  box map uploaded per query on the GPU): admissible and consistent, so paths keep their cost
+  (`SearchBoundTests`, bends off). K = `kUnreachableCost` prunes everything outside. Measured:
+  RoyalBlue search work -45% (CPU) / -54% (GPU), A64 -23% / -16%, completion equal over 5 bend costs;
+  bounds cost ~2.4 s of an A64 GPU run. Measured and off (env knobs only): negotiation windows
+  (`AUTOROUTER_WINDOW_MM`, -40% time but -8 nets on A64), a present-factor cap
+  (`AUTOROUTER_PRESENT_CAP`), weighted A* (`AUTOROUTER_HEURISTIC_WEIGHT`). Diagnostics:
+  `AUTOROUTER_PASS_STATS=1` (searches by size per pass), `AUTOROUTER_LOG_SEARCHES=N`.
+- Keeping pre-routed copper (`remove_existing_routing = false`, `RouteBoard --keep-routing`, dialog
+  checkbox): `BuildTerminalGroups` merges pads joined by a net's existing copper
+  (`BoardCheck::ConnectedCopper`, same touching test as `IsNetConnected`) into one group and adds
+  the piece's track/via cells as terminals (`NetJob::keptCopper/keptPads`, also used by the pour
+  regrouping). Pieces without pads are plain copper. Kept copper is a fixed obstacle for other nets,
+  so it is never ripped up; the writer keeps it (`GetReroutedNets()` is empty).
 - `GridRouter`: PathFinder-style negotiated congestion. Nets (shortest first) grow as trees, pad by
   pad. Each routed net claims keep-out "halos" into every rule set's `m_usage[k]` (3D, track
   centrelines) and `m_viaUsage[k]` (2D, via centres), sized for the pair, with a 0.5 pitch margin
@@ -184,7 +206,8 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
 - `AutorouterCore::DefaultSettingsFor(board)` uses the board's Default net class
   (`net_class` in KiCad 4/5 files, `.kicad_pro` for KiCad 6+) and a pitch of ~(track+clearance)/2.5.
 - `BoardCheck`: independent clearance check and connectivity check (`IsNetConnected`) used to
-  validate router output; keep it independent of the grid.
+  validate router output; keep it independent of the grid. `ConnectedCopper` exposes its notion of
+  connected pieces (used to keep pre-routes).
 - `PcbWriter` (`WriteRoutedKicadPcb` / `SaveRoutedKicadPcb`): edits a copy of the source text, using
   `SexpNode::begin/end` byte offsets. It cuts the segments/arcs/vias (and teardrop zones) of
   `PcbData::GetReroutedNets()` and appends the autorouted tracks/vias before the final `)` in the
@@ -194,13 +217,16 @@ All source files use includes relative to `src/`: `#include "core/PcbData.h"`, `
   Save Routed Board As.... Tested by re-reading (`WriterTests.cpp`); not yet validated with KiCad.
 
 Status (Release, see the `[slow]` test baselines): CPU (deterministic reference): 100% on
-Thermal_Camera, ecc83, pic_programmer, StickHub, interf_u; RoyalBlue 48/69; A64 391/411 in ~130 s.
-GPU (the default, RTX 4090): interf_u ~6 s vs 18-33 s, A64 ~387/411 in ~22-25 s, RoyalBlue ~49/69 in
-~5 s; small boards are on par (~70 ms CUDA start-up). Completion is chaotic: a +-10% bend-cost change
-moves interf_u between 104 and 110 on either back end, so compare back ends over several runs or
-settings, not one. Timings are noisy under machine load. All clearance-clean and connected. Tune with
-`RouteBoard --bend-cost/--via-cost/--directions/--no-net-classes/--cpu`.
-Blind vias and keeping pre-routes are not supported yet.
+Thermal_Camera, ecc83, pic_programmer, StickHub; interf_u 109/110 in ~19 s; RoyalBlue 47/69 in ~15 s;
+A64 384/411 in ~117 s. GPU (the default, RTX 4090): interf_u 102-107 in 6-8 s, A64 380-391 in
+~25-30 s, RoyalBlue 46-50 in ~3-4 s; small boards are on par (~70 ms CUDA start-up). Completion is
+chaotic: bend costs 0.16-0.24 move interf_u between 103 and 109 and A64 between 384 and 390 on the
+CPU, so judge changes over several runs or settings (e.g. 5 bend costs on the CPU), never one; the
+default-setting baselines can be lucky. Search effort itself varies +-10% per GPU run, and timings
+are noisy under machine load: compare time per critical-path expansion. All clearance-clean and
+connected (one unexplained, unreproduced violation in ~100 A64 GPU runs, December 2026: see docs/8).
+Tune with `RouteBoard --bend-cost/--via-cost/--directions/--no-net-classes/--cpu/--target-bound`.
+Blind vias are not supported yet.
 
 ## Testing
 
@@ -218,6 +244,10 @@ libraries - no wxWidgets - which also guards that the core stays wx-free. `tests
 - `BoardCheckTests.cpp`: the checker itself
 - `CudaSearchTests.cpp`: GPU search vs CPU A* on real grids with random congestion (same reachability,
   legal paths, comparable cost), and incremental congestion updates
+- `SearchBoundTests.cpp`: target bounds keep path costs (CPU and GPU, bends off) and cut the work
+  around walled-in pads
+- `KeepRoutingTests.cpp`: keeping pre-routed copper (partly routed boards, kept copper intact, clean,
+  connected; saved files keep their tracks)
 - `TestBoards.h`: board discovery and `LoadBoardCached()` - Catch2 re-runs a test case per leaf
   SECTION, so always load boards through the cache.
 

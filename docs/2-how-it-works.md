@@ -67,7 +67,9 @@ is drawn into the grid:
 Growing the obstacles once means a path search only has to look at single cells, never at
 distances. Obstacles are pads, existing copper that isn't being rerouted, the board edge (plus edge
 clearance) and keep-out zones. Each cell records an **owner**: free, blocked, or belonging to one
-net, which may then pass through its own pads.
+net. A net may also use any cell inside its own pads, even where a neighbouring pad's keep-out
+reaches in (fine-pitch parts need this), but not where a fixed track or via of another net keeps
+tracks out: a track centred on the pad's edge would reach past the pad towards it.
 
 Because different net classes have different widths and clearances, the grid keeps **one obstacle map
 per distinct rule set**; a 0.5 mm power track needs a wider berth than a 0.15 mm signal track.
@@ -105,6 +107,29 @@ cost of a step = length  x (1 + history)  x (1 + present_factor x usage)
 On the CPU this is the classic **A\*** algorithm: always expand the cell that looks cheapest
 counting both the cost so far and an optimistic estimate of the remaining distance. The GPU version
 reaches the same answers by a different, parallel method; see the [GPU page](3-gpu-acceleration.md).
+
+### A sharper estimate near the target
+
+The plain estimate is the straight-line (45-degree) distance to the target. That is a poor guess
+when the target pad is **walled in by other nets' copper**: every route has to pay to cross the
+wall, but the estimate doesn't know it. A\* then has to explore *everything* cheaper than the
+crossing to prove there is no way round, and in late negotiation passes, when crossing a contested
+cell costs as much as 100 mm of track, that means the whole board.
+
+So before such a search, the router runs a small backward search (Dijkstra) inside a box 2 mm
+around the target pad (`TargetBound`). It finds the cheapest way into the pad from the box's edge,
+call it **K**, and the cost to the pad from every cell inside the box:
+
+```
+   outside the box:  estimate = distance to the box + K
+   inside the box:   estimate = the box's own cost to the pad (at most K)
+```
+
+Both are still lower bounds of the true remaining cost, so the search still returns a cheapest
+path. But cells far away now look as expensive as they really are, and are never explored. A pad
+walled in completely by fixed copper gets K = unreachable, and nothing outside the box is searched
+at all. Only pads whose previous search was large get a bound: computing one costs about as much
+as a small search.
 
 A net with many pads is built as a **tree**: start from one pad, connect the nearest unconnected pad
 to everything connected so far, and repeat.
@@ -195,6 +220,28 @@ connect power nets through their planes, but they complete a few nets fewer on t
 The losses are mostly ground pins under BGAs, where other nets' vias leave no plane copper the
 router can count on (its estimate there is deliberately conservative).
 
+## Keeping existing routing (optional)
+
+**Files:** `src/core/GridRouter.cpp` (`BuildTerminalGroups`), `src/core/BoardCheck.cpp`
+(`ConnectedCopper`)
+
+By default the router replaces the routing of the nets it routes. With **keep** turned on
+(`RouteBoard --keep-routing`, or the checkbox in the app's Autorouter dialog) their existing tracks
+and vias stay, and the router only adds what is missing:
+
+1. **Pads already joined by a net's copper count as connected.** `ConnectedCopper` splits the net's
+   pads, tracks and vias into connected pieces, with the same touching test the connectivity check
+   uses. Pads on one piece form one group, and the router only connects the groups.
+2. **New routes may join the kept copper anywhere.** The cells under a piece's tracks and vias are
+   targets, like the pad's own cells.
+3. **Kept copper is never moved.** It is a fixed obstacle for other nets, like any copper that isn't
+   being rerouted. Pieces that join no pad are simply copper: other nets keep clear of them, and
+   their own net may cross them.
+
+A fully routed board therefore needs nothing new (with pours on as well, every sample board routes
+with zero new copper), and a half-routed one is finished around what is there. The saved
+`.kicad_pcb` keeps the original tracks and adds the new ones.
+
 ## Routing several nets at once
 
 When the search runs on the GPU, the router hands it **batches**: several nets whose areas don't
@@ -212,6 +259,11 @@ measured: it didn't make routing faster, because the time is in a few long searc
 Profiling (the router reports its own statistics) shows more than 99% of the time is in path
 search; building the grid and the bookkeeping take a fraction of a second even on the largest board.
 That is why the GPU work targets the search.
+
+Within the search, most of the work is in a few **floods** in the late negotiation passes: searches
+that explore most of the board because crossing congestion has become more expensive than any
+detour. Target bounds remove the floods around walled-in pads (RoyalBlue's search work fell by
+about half). What remains on A64 is congestion spread along a route, which no local bound can see.
 
 ---
 

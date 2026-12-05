@@ -55,7 +55,7 @@ runs them side by side on real boards and checks they agree, so the fast path ca
 from the trusted one. Without a GPU, or after a CUDA error mid-run, the router falls back to the
 CPU and finishes the job.
 
-**Why it matters:** 4-6x faster routing on large boards with no change in what "correct" means,
+**Why it matters:** 3-4.5x faster routing on large boards with no change in what "correct" means,
 and the software still runs on any Windows PC.
 
 ### A clean, reusable core
