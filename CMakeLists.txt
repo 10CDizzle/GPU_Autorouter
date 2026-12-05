@@ -9,7 +9,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # --- Find and enable CUDA if available ---
-find_package(CUDAToolkit)
+option(AUTOROUTER_USE_CUDA "Build the GPU search if the CUDA toolkit is found" ON)
+if(AUTOROUTER_USE_CUDA)
+    find_package(CUDAToolkit)
+endif()
 if(CUDAToolkit_FOUND)
     message(STATUS "Found CUDA Toolkit ${CUDAToolkit_VERSION}. Enabling CUDA language support.")
     # Compile for the GPU(s) in this machine unless told otherwise
@@ -24,19 +27,31 @@ else()
     message(WARNING "CUDA Toolkit not found. Building without CUDA acceleration.")
 endif()
 
-# --- Configure and include wxWidgets from source ---
-# Build wxWidgets as a static library to simplify deployment
-set(wxBUILD_SHARED OFF)
-# We don't need to build the samples or tests
-set(wxBUILD_SAMPLES OFF CACHE INTERNAL "wxWidgets Samples")
-set(wxBUILD_TESTS OFF CACHE INTERNAL "wxWidgets Tests")
+# --- The desktop app needs wxWidgets 3.3, built from source in lib/ ---
+# Without it (e.g. on CI) the core library, RouteBoard and the tests still build.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/lib/wxWidgets-3.3.0/CMakeLists.txt")
+    set(AUTOROUTER_GUI_DEFAULT ON)
+else()
+    set(AUTOROUTER_GUI_DEFAULT OFF)
+endif()
+option(AUTOROUTER_BUILD_GUI "Build the wxWidgets desktop app (needs lib/wxWidgets-3.3.0)" ${AUTOROUTER_GUI_DEFAULT})
 
-# This builds wxWidgets (used only by the GUI application).
-add_subdirectory(lib/wxWidgets-3.3.0)
+if(AUTOROUTER_BUILD_GUI)
+    # Build wxWidgets as a static library to simplify deployment
+    set(wxBUILD_SHARED OFF)
+    # We don't need to build the samples or tests
+    set(wxBUILD_SAMPLES OFF CACHE INTERNAL "wxWidgets Samples")
+    set(wxBUILD_TESTS OFF CACHE INTERNAL "wxWidgets Tests")
+    add_subdirectory(lib/wxWidgets-3.3.0)
+else()
+    message(STATUS "Not building the desktop app (AUTOROUTER_BUILD_GUI is OFF).")
+endif()
 
-# Catch2 is header-only and bundled with wxWidgets. It provides the
-# Catch2::Catch2 target; tests/TestMain.cpp supplies main().
-add_subdirectory(lib/wxWidgets-3.3.0/3rdparty/catch)
+# Catch2 v2 (single header, Boost Software License), vendored in third_party/.
+# tests/TestMain.cpp supplies main().
+add_library(Catch2 INTERFACE)
+target_include_directories(Catch2 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/catch2/include)
+add_library(Catch2::Catch2 ALIAS Catch2)
 
 # Add our KiCad parser library
 add_subdirectory(src/kicad)
@@ -44,8 +59,10 @@ add_subdirectory(src/kicad)
 # Define our core logic as a library that other targets can link to.
 add_subdirectory(src/core)
 
-# Add subdirectories
-add_subdirectory(src/gui)
+# The desktop app.
+if(AUTOROUTER_BUILD_GUI)
+    add_subdirectory(src/gui)
+endif()
 
 # Command-line tools (route a board, export images).
 add_subdirectory(tools)

@@ -29,3 +29,11 @@ target_link_libraries(AutorouterTests PRIVATE
 )
 
 add_test(NAME AutorouterTests COMMAND AutorouterTests)
+
+# Full routes of every sample board on the CPU, against exact baselines (minutes;
+# use a Release build). Identical on Windows (MSVC) and Linux (GCC).
+option(AUTOROUTER_SLOW_TESTS "Register the [slow] CPU full-board routes with CTest" OFF)
+if(AUTOROUTER_SLOW_TESTS)
+    add_test(NAME AutorouterSlowCpu COMMAND AutorouterTests "[slow]~[cuda]")
+    set_tests_properties(AutorouterSlowCpu PROPERTIES LABELS slow TIMEOUT 3600)
+endif()

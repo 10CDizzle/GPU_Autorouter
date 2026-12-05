@@ -1,0 +1,47 @@
+# Builds the core library, RouteBoard and the tests on Linux (GCC) and Windows
+# (MSVC), without CUDA and without the desktop app (wxWidgets 3.3 is built from
+# source and not part of the repository). Runs the fast test suite on both, and
+# the full-board CPU routes against their exact baselines on Linux (the CPU
+# router gives identical results on both platforms).
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Fast tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAUTOROUTER_BUILD_GUI=OFF -DAUTOROUTER_USE_CUDA=OFF
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Fast test suite
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Route a board from the command line
+        shell: bash
+        run: |
+          exe=build/bin/RouteBoard
+          [ -f build/bin/Release/RouteBoard.exe ] && exe=build/bin/Release/RouteBoard.exe
+          "$exe" tests/pcb_files/simple_2layer/ecc83-pp.kicad_pcb --cpu --out-dir out --save-board
+
+  slow:
+    name: Full-board routes, CPU baselines (Linux)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAUTOROUTER_BUILD_GUI=OFF -DAUTOROUTER_USE_CUDA=OFF -DAUTOROUTER_SLOW_TESTS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Every sample board, with and without pours
+        run: ctest --test-dir build -L slow --output-on-failure
